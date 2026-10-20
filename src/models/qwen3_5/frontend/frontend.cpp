@@ -202,7 +202,8 @@ void validate_tokenizer_config(const FrontendResources& resources, Architecture 
         }
         return;
     }
-    if (tokenizer_config.value("add_bos_token", true) ||
+    // TokenizersBackend exports can omit this flag; they do not implicitly insert a BOS.
+    if (tokenizer_config.value("add_bos_token", false) ||
         tokenizer_config.value("add_prefix_space", true)) {
         throw std::invalid_argument(
             "tokenizer_config.json does not match Qwen3.5 tokenizer prefix semantics");
