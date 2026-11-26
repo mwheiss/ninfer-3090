@@ -159,7 +159,7 @@ int main() {
         const std::string dense_env = std::getenv("NINFER_INKLING2_DENSE") ? std::getenv("NINFER_INKLING2_DENSE") : "";
         std::unique_ptr<ink::DenseWeightsQ8> dense_q8;
         if (dense_env == "all" || dense_env == "head") {
-            dense_q8 = std::make_unique<ink::DenseWeightsQ8>(*model, dense_env == "all" ? ink::DenseForm::Q8All : ink::DenseForm::Q8Head, stream);
+            dense_q8 = std::make_unique<ink::DenseWeightsQ8>(reader, *model, dense_env == "all" ? ninfer::DenseQ8::All : ninfer::DenseQ8::Head, stream);
         }
         const ink::DenseWeightsQ8* dense = dense_q8.get();
         ink::ProgramLimits main_limits{4096, 64};
@@ -173,7 +173,7 @@ int main() {
         if (dense != nullptr) { std::printf("dense projections: 8-bit re-encoding (%s)\n", dense_env.c_str()); }
         // --dense-q8 all re-encodes every weight project() reads, so it takes precedence over the tensor-core dense
         // route at every width: a 128-column prefill with prefill_tc.dense gives the bits of one without.
-        if (dense != nullptr && dense->form() == ink::DenseForm::Q8All) {
+        if (dense != nullptr && dense->form() == ninfer::DenseQ8::All) {
             ink::ProgramLimits plain_limits{1024, 128};
             plain_limits.dense = dense;
             ink::ProgramLimits tc_limits = plain_limits;
@@ -199,7 +199,7 @@ int main() {
             ink::ProgramLimits limits{n + kChunk, kChunk};
             ink::TextProgram exact(*model, limits, stream);
             std::unique_ptr<ink::DenseWeightsQ8> all;
-            if (dense == nullptr) { all = std::make_unique<ink::DenseWeightsQ8>(*model, ink::DenseForm::Q8All, stream); }
+            if (dense == nullptr) { all = std::make_unique<ink::DenseWeightsQ8>(reader, *model, ninfer::DenseQ8::All, stream); }
             limits.dense = dense != nullptr ? dense : all.get();
             ink::TextProgram eight(*model, limits, stream);
             std::vector<double> klds;
@@ -220,7 +220,7 @@ int main() {
             for (double k : klds) { mean += k; }
             mean /= static_cast<double>(klds.size());
             std::printf("dense Q8 (%s) vs BF16 over %d tokens: KLD mean %.3e median %.3e p99 %.3e max %.3e; argmax agrees %d/%d (%.2f%%)\n",
-                        limits.dense->form() == ink::DenseForm::Q8All ? "all" : "head", n, mean, sorted[sorted.size() / 2], sorted[sorted.size() * 99 / 100], sorted.back(), agree, n, 100.0 * agree / n);
+                        limits.dense->form() == ninfer::DenseQ8::All ? "all" : "head", n, mean, sorted[sorted.size() / 2], sorted[sorted.size() * 99 / 100], sorted.back(), agree, n, 100.0 * agree / n);
         }
 
         // Measurements over a text of token ids (each runs only that, not the golden comparison):

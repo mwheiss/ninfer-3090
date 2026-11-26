@@ -2,6 +2,7 @@
 // injection, block backbone, Markov head) and build_inkling2_head.
 
 #include "models/inkling2/program/dspark_program.h"
+#include "models/inkling2/program/dense_q8.h"
 
 #include "core/copy_batch.h"
 #include "core/host_gather.h"
@@ -58,7 +59,7 @@ DeviceArena drafter_workspace(const Model& model, std::int32_t max_chunk, Device
 } // namespace
 
 DSparkProgram::DSparkProgram(const Model& model, std::int32_t max_context, std::int32_t max_chunk, cudaStream_t stream,
-                             const ops::Q8Weight* head_q8, bool kv_fp16, std::int32_t global_window, bool head_copy, DeviceSpan workspace)
+                             bool kv_fp16, std::int32_t global_window, bool head_copy, DeviceSpan workspace)
     : model_(model), config_(require_dspark(model)), text_(model.config()), max_context_(max_context), max_chunk_(max_chunk),
       stream_(stream), workspace_(drafter_workspace(model, max_chunk, workspace)) {
     const DSparkConfig& c = config_;
@@ -115,7 +116,9 @@ DSparkProgram::DSparkProgram(const Model& model, std::int32_t max_context, std::
     }
     DeviceBuffer wo_t(transposed.size() * 4);
     cuda(cudaMemcpyAsync(wo_t.p, transposed.data(), transposed.size() * 4, cudaMemcpyHostToDevice, stream_), "W_o upload");
-    const Tensor head = model_.tensor(model_.weights().head, {i32(h), i32(v)});
+    const auto* head_q8 = model_.dense_weights() ? &model_.dense_weights()->head() : nullptr;
+    Tensor head;
+    if (head_q8 == nullptr) { head = model_.tensor(model_.weights().head, {i32(h), i32(v)}); }
     // The head the target reads: BF16, or its Q8_G32_FP16 re-encoding (values [V, H], scales [V, H / 32]).
     const ops::DenseMatrix head_matrix = head_q8 != nullptr ? ops::DenseMatrix{head_q8->values, QType::Q8_G32_FP16, i32(v), i32(h), head_q8->scales}
                                                             : ops::DenseMatrix{head.data, QType::BF16, i32(v), i32(h)};

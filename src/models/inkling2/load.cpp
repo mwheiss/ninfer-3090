@@ -1,7 +1,8 @@
-// Written for NInfer-3090. The pattern follows src/models/dsv4/load.cpp; every parameter is device resident (the BF16
-// expert banks as their exact MXFP8 re-encoding with --mxfp8-experts, read from the file and never uploaded as BF16).
+// Written for NInfer-3090. File-backed BF16 projections and expert banks are re-encoded at load
+// when their corresponding dense Q8 or MXFP8 option is selected.
 
 #include "models/inkling2/model.h"
+#include "models/inkling2/program/dense_q8.h"
 
 #include "artifact/binder.h"
 #include "artifact/views.h"
@@ -30,7 +31,7 @@ using artifact::Shape;
 
 class Bindings {
 public:
-    explicit Bindings(artifact::Binder& binder) : binder_(binder) {}
+    explicit Bindings(artifact::Binder& binder, DenseQ8 dense_q8) : binder_(binder), dense_q8_(dense_q8) {}
 
     WeightId parameter(const std::string& name, Shape shape, std::optional<artifact::Residency> where = std::nullopt) {
         const WeightId id{references.size()};
@@ -38,6 +39,14 @@ public:
         return id;
     }
 
+    WeightId projection(const std::string& name, Shape shape, bool head = false) {
+        const bool encoded = dense_q8_ == DenseQ8::All || (head && dense_q8_ == DenseQ8::Head);
+        const WeightId id = parameter(name, std::move(shape), encoded ? artifact::Residency::File : artifact::Residency::Device);
+        dense_projections.push_back(id);
+        return id;
+    }
+
+    std::vector<WeightId> dense_projections;
     // Where the parameters bound next live: on the device, or (vision overlay) in pinned host memory.
     artifact::Residency residency = artifact::Residency::Device;
     // --mxfp8-experts: the BF16 expert banks stay in the file (load_model re-encodes them from it).
@@ -49,6 +58,7 @@ public:
 
 private:
     artifact::Binder& binder_;
+    DenseQ8 dense_q8_;
 };
 
 LayerWeights bind_layer(Bindings& b, const TextConfig& c, std::uint32_t layer) {
@@ -63,17 +73,17 @@ LayerWeights bind_layer(Bindings& b, const TextConfig& c, std::uint32_t layer) {
         w.q_norm      = b.parameter(a + "q_norm", {h});
         w.k_norm      = b.parameter(a + "k_norm", {h});
         w.v_norm      = b.parameter(a + "v_norm", {h});
-        w.k_conv_proj = b.parameter(a + "k_conv_proj", {std::uint64_t(c.kv_heads) * k, h});
-        w.v_conv_proj = b.parameter(a + "v_conv_proj", {std::uint64_t(c.kv_heads) * k, h});
+        w.k_conv_proj = b.projection(a + "k_conv_proj", {std::uint64_t(c.kv_heads) * k, h});
+        w.v_conv_proj = b.projection(a + "v_conv_proj", {std::uint64_t(c.kv_heads) * k, h});
     }
     if (layer > 0) { w.res_query = local ? b.parameter(a + "res_query", {h}) : b.parameter(a + "res_query", {3, h}); }
-    w.q         = b.parameter(a + "q", {q, h});
-    w.k         = b.parameter(a + "k", {kv, h});
-    w.v         = b.parameter(a + "v", {kv, h});
-    w.output    = b.parameter(a + "output", {h, q});
-    w.gate      = b.parameter(a + "gate", {q, h});
-    w.rel       = b.parameter(a + "rel", {std::uint64_t(c.heads) * c.d_rel, h});
-    w.sink      = b.parameter(a + "sink", {c.heads, h});
+    w.q         = b.projection(a + "q", {q, h});
+    w.k         = b.projection(a + "k", {kv, h});
+    w.v         = b.projection(a + "v", {kv, h});
+    w.output    = b.projection(a + "output", {h, q});
+    w.gate      = b.projection(a + "gate", {q, h});
+    w.rel       = b.projection(a + "rel", {std::uint64_t(c.heads) * c.d_rel, h});
+    w.sink      = b.projection(a + "sink", {c.heads, h});
     w.q_clip    = b.parameter(a + "q_clip", {c.heads, c.head_dim});
     w.rel_clip  = b.parameter(a + "rel_clip", {c.heads, c.d_rel});
     w.rel_bias  = b.parameter(a + "rel_bias", {c.rel_extent_of(layer), c.d_rel});
@@ -191,7 +201,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& c) {
     TextWeights w;
     w.embedding         = b.parameter("text/embedding", {v, h});
     w.embedding_norm    = b.parameter("text/embedding_norm", {h});
-    w.head              = b.parameter("text/head", {v, h});
+    w.head              = b.projection("text/head", {v, h}, true);
     w.output_norm       = b.parameter("text/output_norm", {h});
     w.output_res_query  = b.parameter("text/output_res_query", {h});
     w.loop_res_query    = b.parameter("text/loop/res_query", {2 * std::uint64_t(c.core_layers()), h});
@@ -248,9 +258,10 @@ ops::SituExpertBank bind_bank(const std::vector<BoundWeight>& bound, const Layer
 }
 
 // The drafter's direct reads (dspark_program.cpp): vectors and the fusion weights as FP32 words, the Markov
-// token table, its output projection and the borrowed text token table and head as BF16 words; every other matrix
+// token table, its output projection and the borrowed text token table as BF16. A Q8 target supplies its head
+// after the dense encoder validates the BF16 source, otherwise the drafter uses the BF16 head. Every other matrix
 // goes through Model::matrix (Q8_0 blocks or BF16). Checked at load, whatever the converter wrote.
-void check_dspark_formats(const std::vector<BoundWeight>& bound, const DSparkWeights& w, const TextWeights& text) {
+void check_dspark_formats(const std::vector<BoundWeight>& bound, const DSparkWeights& w, const TextWeights& text, bool encoded_head) {
     const auto require = [&](WeightId id, QType format, const char* what) {
         const BoundWeight& weight = bound.at(id.index);
         const auto& g             = whole_parent(weight).geometry;
@@ -261,7 +272,8 @@ void check_dspark_formats(const std::vector<BoundWeight>& bound, const DSparkWei
     for (const WeightId id : {w.fuse, w.rnn_context_norm, w.mask_embedding, w.output_norm, w.joint_bias, w.hidden_out_bias}) {
         require(id, QType::FP32, "FP32");
     }
-    for (const WeightId id : {w.markov_embedding, w.hidden_out, text.embedding, text.head}) { require(id, QType::BF16, "BF16"); }
+    for (const WeightId id : {w.markov_embedding, w.hidden_out, text.embedding}) { require(id, QType::BF16, "BF16"); }
+    if (!encoded_head) { require(text.head, QType::BF16, "BF16"); }
     for (const DSparkLayerWeights& l : w.layers) {
         for (const WeightId id : {l.attn_norm, l.q_norm, l.k_norm, l.context_k_norm, l.context_norm, l.ffn_norm}) {
             require(id, QType::FP32, "FP32");
@@ -372,13 +384,46 @@ Tensor Model::tensor(WeightId id, std::initializer_list<std::int32_t> ne) const 
     return t;
 }
 
+// A logical matrix can be a slice of a stored parent shared with another binding (e.g. an
+// embedding). File residency removes only this binding's device demand, never the other user's.
+std::vector<DenseMatrixSource> Model::dense_sources(const artifact::Reader& reader, DenseQ8 form) const {
+    if (form == DenseQ8::Off) { throw std::invalid_argument("inkling2: dense Q8 requires head or all"); }
+    std::vector<DenseMatrixSource> sources;
+    for (WeightId id : dense_projections_) {
+        if (form == DenseQ8::Head && id.index != weights_.head.index) { continue; }
+        const BoundWeight& weight = bound_.at(id.index);
+        const auto& shape = weight.view.shape;
+        const auto& parts = reader.directory().bindings.at(weight.name).parts;
+        if (parts.empty() || shape.size() != 2 || shape[0] > std::numeric_limits<std::int32_t>::max() ||
+            !shape[1] || shape[1] > std::numeric_limits<std::int32_t>::max() || shape[1] % 32 != 0) {
+            throw ArtifactError(weight.name + ": dense Q8 needs a matrix with whole 32-value groups");
+        }
+        const auto object = parts.front().object;
+        const auto& geometry = reader.geometry(object);
+        auto end = parts.front().begin;
+        for (const auto& part : parts) {
+            if (part.object.index != object.index || part.begin != end || part.end <= end || part.end > geometry.elements) {
+                throw ArtifactError(weight.name + ": dense Q8 needs one contiguous BF16 region");
+            }
+            end = part.end;
+        }
+        if (geometry.format != QType::BF16 || geometry.layout != QuantLayout::Contiguous ||
+            end - parts.front().begin != weight_element_count(shape)) {
+            throw ArtifactError(weight.name + ": dense Q8 needs contiguous BF16 weights");
+        }
+        const auto offset = artifact::object_offset(reader.directory().object(object)) + parts.front().begin * 2;
+        sources.push_back({id, offset, static_cast<std::int32_t>(shape[0]), static_cast<std::int32_t>(shape[1])});
+    }
+    return sources;
+}
+
 bool is_inkling2(const artifact::Reader& reader) { return is_inkling2_config(reader.directory()); }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, DeviceContext& device, const LoadComponents& components,
                                   const StartupObserver* observer) {
     TextConfig config = parse_config(reader.directory());
     artifact::Binder binder(reader);
-    Bindings bindings(binder);
+    Bindings bindings(binder, components.dense_q8);
     bindings.bf16_experts_in_file = want_mxfp8(reader, components);
     TextWeights weights = bind_text(bindings, config);
     std::optional<DSparkConfig> dspark;
@@ -415,10 +460,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, DeviceContext&
     std::vector<BoundWeight> bound;
     bound.reserve(references.size());
     for (auto& reference : references) {
-        // A bank left in the file has no view: it is re-encoded below.
-        bound.push_back({reference.name, reference.residency == artifact::Residency::File ? WeightView{} : artifact::bind_view(reference, backing)});
+        // File-backed banks and projections retain their logical shape, without a device allocation.
+        bound.push_back({reference.name, reference.residency == artifact::Residency::File ? WeightView{reference.shape, {}} : artifact::bind_view(reference, backing)});
     }
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights), std::move(bound), std::move(backing)));
+    model->dense_projections_ = std::move(bindings.dense_projections);
+    if (components.dense_q8 != DenseQ8::Off) {
+        model->dense_ = std::make_unique<DenseWeightsQ8>(reader, *model, components.dense_q8, device.transfer_stream);
+    }
     if (bindings.bf16_experts_in_file) {
         // Each BF16 bank, an expert at a time: read from the file into pinned staging (two slots, so the next read
         // overlaps this one's copy and encode), copied to the device and encoded into the layer's MXFP8 arrays.
@@ -514,7 +563,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, DeviceContext&
     }
     if (cudaStreamSynchronize(nullptr) != cudaSuccess) { throw std::runtime_error("inkling2: the BF16 banks' row exponents failed"); }
     if (dspark) {
-        check_dspark_formats(model->bound_, dspark_weights, model->weights_);
+        check_dspark_formats(model->bound_, dspark_weights, model->weights_, model->dense_ != nullptr);
         for (const DSparkLayerWeights& l : dspark_weights.layers) {
             for (const WeightId id : {l.q, l.k, l.v, l.output, l.context_k, l.context_v, l.gate, l.up, l.down}) { (void)model->matrix(id); }
         }

@@ -1018,6 +1018,35 @@ re-encodes the LM head (926 MB of BF16 read per token becomes 492 MB); `all` als
 projection (q, rel, gate, sink, k, v, the dynamic-tap projections and the output; 3.52 GB a token becomes 1.87 GB).
 The experts are NVFP4 already, and the controllers, router and convolutions stay as they are.
 
+The loader streams the selected BF16 matrices from the artifact in tiles of at most 8 MiB.
+Only Q8 codes and their FP16 scales stay on the device for these projections. A shared
+artifact object still receives BF16 backing when another binding needs its original values.
+Prefill at every chunk width, decode and DSpark verification read the same quantized weights.
+The drafter also borrows the target's Q8 head. The BF16 upload and quantization occur at startup;
+serving does not stream dense weights over PCIe. Context fitting runs after the tile buffers are freed.
+
+On one RTX 3090 at 290 W, the Q8 artifact with MXFP8 experts, RK4V4 global KV, adaptive
+DSpark and overlay vision used 16.75 GiB of device weights with `--dense-q8 all`.
+At the same settings the earlier Q8 loader used 18.81 GiB and the original dense BF16
+path used 17.72 GiB. All 200,058 target logits at 116 teacher-forced positions matched
+the earlier Q8 loader bit for bit, including 2,048-column prefill and four-column
+verification calls. BF16 and Q8 agreed on the top token at 115 of those positions.
+Median cold prefill over three 15,203-token requests was 1,218 tok/s for this loader,
+1,226 for the earlier Q8 loader and 2,518 for BF16 dense. The tensor-core BF16 and
+quantized projection paths have different prefill throughput.
+
+For a long-context single stream with cached turns on this card, add these options to
+`ninfer-serve` with the Inkling artifact. The fixed floor avoids probing larger allocations
+at startup. The 520 MiB startup reserve allows for first-request, image and transient allocations.
+Check free memory during real requests when choosing a reserve for another card or workload.
+
+```sh
+--dense-q8 all --kv-dtype rk4v4 --mxfp8-experts on \
+--spec dspark --draft-tokens 3 --draft-min-p 0.5 --dspark-adaptive on --dspark-window 16384 \
+--vision --vision-residency overlay --max-concurrency 1 --prefill-chunk 2048 \
+--max-context 491520 --fit-context 491520 --vram-headroom-mib 520
+```
+
 Measured on the V100 (2026-11-21). KLD(BF16 || Q8) per position is teacher-forced over 3072 tokens of English
 prose, Markdown and C++ (`ninfer_inkling2_golden_test` with `NINFER_INKLING2_DENSE_KLD`). "Program" is the golden
 test's 127-step decode (three ABBA rounds). "Serve" is the mean over four greedy chat requests of 300 tokens through
@@ -1804,7 +1833,7 @@ floor (109.6-109.7), `--dspark-adaptive off` at 7 (92-96), carrying the measured
 request (110.2), prompt lookup in exact mode (lk3 108.9, +3% struct only). Run-to-run spread on repeats: ~0.1 tok/s.
 
 At startup the engine picks the widest prefill chunk whose programs fit beside `--max-context` with 256 MiB to spare
-(`kStartupSpare`). With `--spec dspark` it tries, for each chunk, the drafter at its best and then gives up what costs
+by default. An explicit `--vram-headroom-mib` applies to the final allocation as well as the fit search. With `--spec dspark` it tries, for each chunk, the drafter at its best and then gives up what costs
 it least, never the output:
 
 1. the drafter's 4-bit copy of the text head (261 MB); without it the base logits read the target's BF16 head

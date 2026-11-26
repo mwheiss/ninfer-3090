@@ -40,8 +40,8 @@ struct ProgramLimits {
     std::vector<std::uint32_t> tap_visits;
     // A forward of 2..max_rollback tokens can be cut back afterwards by keep() (speculative verification).
     std::int32_t max_rollback = 0;
-    // Opt-in, lossy: the 8-bit re-encodings (DenseWeightsQ8) the dense projections that have one run over, at every width;
-    // null: the artifact's BF16 weights. Not owned: it must outlive the Program.
+    // The Model supplies its Q8 weights at every width. A diagnostic on a BF16 Model can supply
+    // a separate Q8 representation here; the owner must outlive the Program.
     const DenseWeightsQ8* dense = nullptr;
     // A forward of at most ops::kSplitMaxColumns tokens (decode, verification) splits each attention column's keys
     // into blocks of 256 (ops::relative_bias_sink_attention's split workspace) once a column can see more than

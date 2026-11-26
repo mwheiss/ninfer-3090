@@ -86,7 +86,6 @@ constexpr std::size_t kDefaultInkling2HostBytes = 8ULL << 30;
 // The prefill chunks tried at startup, widest first (the tensor-core prefill gains with the width), and the device
 // memory left free after the programs for what the first requests allocate (cuBLAS's handle, say).
 constexpr std::int32_t kChunks[] = {2048, 1024, 512, 256};
-constexpr std::size_t kStartupSpare = 256U << 20;
 // With --prefill-cublas, an NVFP4 expert with at least this many entries in a prefill forward runs on cuBLAS over its
 // decoded rows (ProgramLimits::TensorCoreParts::blas_experts): measured best on a V100 of 256 / 384 / 512 / 768 / 1024
 // at chunks 2048 and 4096 (docs/maintainer/inkling2-model.md, "Tensor-core prefill").
@@ -313,9 +312,6 @@ std::optional<models::qwen3_5::execution::ValueMeans> lowbit_value_means(const s
 } // namespace
 
 struct Inkling2Core::Programs {
-    // --dense-q8: the re-encoded weights, owned here once the programs are built (build_programs hands them over
-    // last) and read through views by the text Program and the drafter (declared first, so it outlives both).
-    std::unique_ptr<ink::DenseWeightsQ8> dense;
     // Prefix reuse (context_cache.enabled): the pool of resumable positions in host memory (inkling2_prefix_pool.h),
     // each a snapshot of the text Program (and of the drafter, with one) beside the global rows below it. Declared
     // before the programs, so its pinned memory outlives any copy they still run.
@@ -333,22 +329,12 @@ struct Inkling2Core::Programs {
     std::vector<DeviceBuffer> held_memory;
     std::vector<Tensor> held;
     DeviceBuffer argmax{64 * 4}; // I32 [<= 64]: a forward's greedy tokens, one per column
-    // dense_q8 is a view: the caller keeps the owner until build_programs succeeds, so a failed attempt never takes it.
-    Programs(const ink::Model& model, const ink::DenseWeightsQ8* dense_q8, ink::ProgramLimits limits, cudaStream_t stream)
-        : text(model, with_dense(std::move(limits), dense_q8), stream) {}
-
-private:
-    static ink::ProgramLimits with_dense(ink::ProgramLimits limits, const ink::DenseWeightsQ8* dense) {
-        limits.dense = dense;
-        return limits;
-    }
+    Programs(const ink::Model& model, ink::ProgramLimits limits, cudaStream_t stream)
+        : text(model, std::move(limits), stream) {}
 };
 
-// The text Program at chunk_ and, as configured, the drafter, its held taps, the vision tower and the snapshots.
-// `dense` stays the caller's until every allocation has succeeded; only then does it move into programs_, so a
-// throw (an attempt at a chunk that does not fit) leaves the caller holding it for the next attempt.
-void Inkling2Core::build_programs(ink::ProgramLimits limits, std::unique_ptr<ink::DenseWeightsQ8>& dense, const ink::VisionConfig* vision,
-                                  bool dspark) {
+// The Model owns the resident weights across every context-sizing attempt.
+void Inkling2Core::build_programs(ink::ProgramLimits limits, const ink::VisionConfig* vision, bool dspark) {
     limits.max_chunk = chunk_;
     // The tower encodes in the text Program's workspace, before the prompt's forwards: it holds the larger of the two.
     if (vision != nullptr) { limits.min_workspace_bytes = ink::VisionEncoder::workspace_bytes(*model_); }
@@ -362,10 +348,10 @@ void Inkling2Core::build_programs(ink::ProgramLimits limits, std::unique_ptr<ink
         limits.lend_bytes = dflash2_ ? ink::DFlash2Program::workspace_bytes(*model_, dflash2_->config(), draft_chunk)
                                      : ink::DSparkProgram::workspace_bytes(*model_, draft_chunk);
     }
-    programs_ = std::make_unique<Programs>(*model_, dense.get(), limits, stream_);
+    programs_ = std::make_unique<Programs>(*model_, limits, stream_);
     if (dspark && dflash2_) {
         programs_->drafter = std::make_unique<ink::DFlash2Program>(*model_, *dflash2_, limits.max_context, draft_chunk, stream_,
-                                                                   dense ? &dense->head() : nullptr, limits.kv_fp16, drafter_head_copy_,
+                                                                   model_->dense_weights() ? &model_->dense_weights()->head() : nullptr, limits.kv_fp16, drafter_head_copy_,
                                                                    programs_->text.lent());
     } else if (dspark) {
         // With --dense-q8 the drafter proposes from the target's re-encoded head, the one it verifies against.
@@ -374,8 +360,7 @@ void Inkling2Core::build_programs(ink::ProgramLimits limits, std::unique_ptr<ink
             throw std::invalid_argument("--dspark-window: 0 (the whole context) or at least the drafter's sliding window (" +
                                         std::to_string(model_->dspark_config()->sliding_window) + ")");
         }
-        programs_->drafter = std::make_unique<ink::DSparkProgram>(*model_, limits.max_context, draft_chunk, stream_,
-                                                                  dense ? &dense->head() : nullptr, limits.kv_fp16,
+        programs_->drafter = std::make_unique<ink::DSparkProgram>(*model_, limits.max_context, draft_chunk, stream_, limits.kv_fp16,
                                                                   static_cast<std::int32_t>(window), drafter_head_copy_, programs_->text.lent());
     }
     if (dspark) {
@@ -439,7 +424,6 @@ void Inkling2Core::build_programs(ink::ProgramLimits limits, std::unique_ptr<ink
         programs_->pool->reserve_entries(static_cast<std::size_t>(slots_));
         snapshot_host_bytes_ = capacity;
     }
-    programs_->dense = std::move(dense);
 }
 
 struct Inkling2Core::Job {
@@ -596,7 +580,8 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                              {.vision         = options_.enable_vision,
                               .dspark         = options_.speculative.backend == SpeculativeBackend::DSpark && slots_ == 1,
                               .vision_overlay = options_.enable_vision && options_.vision_residency == VisionResidency::Overlay,
-                              .experts_mxfp8  = options_.experts_mxfp8},
+                              .experts_mxfp8  = options_.experts_mxfp8,
+                              .dense_q8       = options_.dense_q8},
                              &options_.startup_observer);
     const ink::VisionConfig* vision = options_.enable_vision ? model_->vision_config() : nullptr;
     // --spec dflash2 --draft-model: the release, read once (its device forms are built with the programs).
@@ -742,11 +727,6 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
             limits.tap_visits   = dc->target_visits;
             limits.max_rollback = static_cast<std::int32_t>(dc->block_size);
         }
-        std::unique_ptr<ink::DenseWeightsQ8> dense;
-        if (options_.dense_q8 != DenseQ8::Off) {
-            dense = std::make_unique<ink::DenseWeightsQ8>(*model_, options_.dense_q8 == DenseQ8::All ? ink::DenseForm::Q8All : ink::DenseForm::Q8Head,
-                                                   stream_);
-        }
         // The widest chunk whose programs fit beside max_context (or --prefill-chunk's alone).
         std::vector<std::int32_t> chunks;
         const auto make_chunks = [&] {
@@ -793,14 +773,14 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
         // free memory drops by less than it allocated (spill_shortfall). Such a build does not fit: its KV rings or
         // workspace would be read over PCIe. The driver spills only once device memory runs out, so a spill also leaves
         // free memory at about nothing (kSpilledFree); a shortfall with memory still free is a release landing during the
-        // build (an earlier attempt's), not a spill. `spare` also requires kStartupSpare left free.
+        // build (an earlier attempt's), not a spill.
         constexpr std::size_t kSpilledFree = 64U << 20;
         const auto build_resident = [&](bool with_drafter, bool spare) {
             std::size_t free_before = 0, free_bytes = 0, total_bytes = 0;
             check_cuda(cudaDeviceSynchronize(), "device synchronize"); // earlier attempts' releases land first
             check_cuda(cudaMemGetInfo(&free_before, &total_bytes), "memory info");
             const std::uint64_t live_before = device_bytes_live();
-            build_programs(limits, dense, vision, with_drafter);
+            build_programs(limits, vision, with_drafter);
             check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "memory info");
             const std::uint64_t grown = device_bytes_live() - live_before;
             if (spill_shortfall(free_before, free_bytes, grown) != 0 && free_bytes < kSpilledFree) {
@@ -813,7 +793,9 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                                              "largest context that fits");
                 }
             }
-            if (spare && free_bytes < kStartupSpare) { throw std::runtime_error("inkling2: under the startup spare"); }
+            if ((spare || options_.flash_next.vram_headroom_bytes.has_value()) && free_bytes < fit_context_headroom_bytes(options_)) {
+                throw std::runtime_error("inkling2: insufficient free VRAM for the requested headroom");
+            }
         };
         // Several slots: the widest chunk at max_context per slot, else the narrowest chunk at the largest context per
         // slot (a multiple of kFitStep) that fits, found by halving: the request ceiling follows it. One slot with
@@ -833,7 +815,6 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
             } catch (const std::invalid_argument&) {
                 throw;
             } catch (const std::exception&) {
-                if (programs_ && programs_->dense) { dense = std::move(programs_->dense); }
                 programs_.reset();
                 (void)cudaGetLastError();
                 return false;
@@ -869,14 +850,12 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                         throw std::runtime_error("inkling2: " + who + "the context floor of " + std::to_string(options_.fit_context_floor) +
                                                  " positions" + (slots_ > 1 ? " per slot" : "") + " does not fit on the device");
                     }
-                    dense = std::move(programs_->dense);
                     programs_.reset();
                     lo = floor_steps;
                 }
                 while (hi > lo + 1) {
                     const std::uint32_t mid = lo + (hi - lo) / 2;
                     if (fits(chunks.back(), mid * step)) {
-                        dense = std::move(programs_->dense);
                         programs_.reset();
                         lo = mid;
                     } else {
@@ -909,7 +888,6 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                 const std::uint32_t base     = limits.kv_pool_pages;
                 std::uint32_t extra = free_bytes > keep ? static_cast<std::uint32_t>(std::min<std::size_t>((free_bytes - keep) / page_bytes, static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max() / kPagedKVPageSize) - base)) : 0;
                 while (extra > 0) {
-                    dense = std::move(programs_->dense);
                     programs_.reset();
                     limits.kv_pool_pages = base + extra;
                     try {
@@ -918,7 +896,6 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                     } catch (const std::invalid_argument&) {
                         throw;
                     } catch (const std::exception&) {
-                        if (programs_ && programs_->dense) { dense = std::move(programs_->dense); }
                         programs_.reset();
                         (void)cudaGetLastError();
                         extra = extra * 3 / 4;
@@ -933,7 +910,6 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                 attempts.clear(); // built: the programs of the last fit are kept
             } else {
                 // The context is chosen; the attempts below pick the chunk and the drafter's form at it.
-                dense = std::move(programs_->dense);
                 programs_.reset();
                 limits.max_context = static_cast<std::int32_t>(options_.max_context);
                 make_chunks();
@@ -952,8 +928,6 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                 throw;
             } catch (const std::exception&) {
                 if (last) { throw; }
-                // A throw inside build_programs left `dense` here; one after it (the spare check) takes it back.
-                if (programs_ && programs_->dense) { dense = std::move(programs_->dense); }
                 programs_.reset();
                 (void)cudaGetLastError(); // a failed allocation's error, not sticky
             }
@@ -966,7 +940,8 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
     std::string drafter_note;
     if (programs_->drafter) {
         drafter_note = std::string(dflash2_ ? " | drafter DFlash2 " + dflash2_->source() : std::string(" | drafter DSpark")) +
-                       (drafter_head_copy_ ? " | drafter head 4-bit copy" : " | drafter head: the target's BF16") +
+                       (model_->dense_weights() ? " | drafter head: the target's Q8"
+                                                : drafter_head_copy_ ? " | drafter head 4-bit copy" : " | drafter head: the target's BF16") +
                        (dflash2_ ? std::string() : " | drafter window " + (drafter_window_ == 0 ? std::string("whole context") : std::to_string(drafter_window_)));
     }
     dflash2_.reset(); // the drafter holds its own device forms
@@ -975,7 +950,11 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
     load_.model_name          = "Inkling-2-Mini";
     load_.artifact_id         = artifact::artifact_id_hex(reader.artifact_id());
     load_.weight_formats      = {"bf16", "ggml_q8_0", "ggml_rec_nvfp4_nvfp4", "fp32"};
-    if (options_.dense_q8 != DenseQ8::Off) { load_.weight_formats.push_back("q8_g32_fp16 (re-encoded at load)"); }
+    if (const auto* dense = model_->dense_weights()) {
+        load_.weight_formats.push_back("q8_g32_fp16 (re-encoded at load)");
+        load_.notes.push_back("dense Q8 | " + std::to_string(dense->bytes() >> 20) + " MiB resident from " +
+                              std::to_string(dense->source_bytes() >> 20) + " MiB of artifact BF16");
+    }
     if (model_->mxfp8_expert_layers() > 0) {
         load_.weight_formats.push_back("mxfp8 (BF16 experts re-encoded at load, exact)");
         load_.notes.push_back("experts | " + std::to_string(model_->mxfp8_expert_layers()) + " BF16 layers held as MXFP8 (exact, " +
@@ -1056,6 +1035,12 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
     load_.artifact_bytes_read  = stats.read_bytes + reencode.read_bytes;
     load_.host_to_device_bytes = stats.h2d_bytes + reencode.h2d_bytes;
     load_.peak_staging_bytes   = std::max<std::uint64_t>(stats.peak_staging_bytes, reencode.staging_bytes);
+    if (const auto* dense = model_->dense_weights()) {
+        load_.artifact_bytes_read  += dense->source_bytes();
+        load_.host_to_device_bytes += dense->source_bytes();
+        load_.upload_seconds       += dense->load_seconds();
+        load_.peak_staging_bytes    = std::max<std::uint64_t>(load_.peak_staging_bytes, dense->staging_bytes());
+    }
     load_.device_object_count  = stats.device_object_count;
     load_.host_object_count    = stats.host_object_count;
     // The worker binds the device before it takes requests; a failure there fails the construction.
@@ -2681,10 +2666,10 @@ MemorySummary Inkling2Core::memory_summary() const {
     }
     // The weights on the device: the artifact's device backing (its allocations, alignment included; h2d_bytes is
     // the payload transferred), the MXFP8 expert banks and the BF16 banks' row exponents made at load, and any
-    // --dense-q8 re-encoding kept beside it.
+    // dense Q8 buffers replacing their BF16 sources.
     const std::size_t weights = static_cast<std::size_t>(model_->storage_stats().device_capacity_bytes) +
                                 static_cast<std::size_t>(model_->mxfp8_expert_bytes()) + static_cast<std::size_t>(model_->bank_exponent_bytes()) +
-                                (programs_->dense ? programs_->dense->bytes() : 0);
+                                (model_->dense_weights() ? model_->dense_weights()->bytes() : 0);
     m.weights = {.capacity_bytes = weights, .used_bytes = weights, .peak_used_bytes = weights};
     m.available_after_weights_bytes = free_after_weights_;
     return m;

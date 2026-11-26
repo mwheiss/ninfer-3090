@@ -24,19 +24,18 @@ namespace ninfer::models::inkling2 {
 
 class DSparkProgram final : public Drafter {
 public:
-    // max_context sizes the global layer's ring; max_chunk is the most positions one extend() takes. head_q8, when
-    // the target runs its head over an 8-bit re-encoding (DenseWeightsQ8::head, a view of the owner both Programs read), is
-    // read in place of the BF16 head so the drafts are proposed from the logits the target verifies them with; its
-    // owner must outlive the drafter. kv_fp16: the context rings hold FP16 (round to nearest), half the bytes; only the
+    // max_context sizes the global ring; max_chunk bounds extend(). The drafter borrows the Model's
+    // dense Q8 head when present, for both its base logits and Markov precompute.
+    // kv_fp16: the context rings hold FP16 (round to nearest), half the bytes; only the
     // drafts can change, never the verified output. global_window, when positive and under max_context: the global
     // layers attend over only their last global_window context positions, held in a ring of that many (a fraction of
-    // the bytes at a long context; again only the drafts can change). head_copy false (and no head_q8): the base
+    // the bytes at a long context; again only the drafts can change). head_copy false (with a BF16 target head): the base
     // logits read the target's BF16 head instead of the drafter's 4-bit copy of it (261 MB less, a slower draft).
     // workspace, when given (at least workspace_bytes(model, max_chunk)), is borrowed instead of allocated: a region
     // nothing else holds data in while extend() or draft() runs (the text Program's lent region, TextProgram::lent());
     // neither leaves anything there once it returns.
     DSparkProgram(const Model& model, std::int32_t max_context, std::int32_t max_chunk, cudaStream_t stream,
-                  const ops::Q8Weight* head_q8 = nullptr, bool kv_fp16 = false, std::int32_t global_window = 0,
+                  bool kv_fp16 = false, std::int32_t global_window = 0,
                   bool head_copy = true, DeviceSpan workspace = {});
     // The workspace extend() (of up to max_chunk positions) and draft() take.
     [[nodiscard]] static std::size_t workspace_bytes(const Model& model, std::int32_t max_chunk);

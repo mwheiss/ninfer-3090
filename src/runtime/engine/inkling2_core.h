@@ -32,7 +32,6 @@
 
 namespace ninfer::models::inkling2 {
 struct ProgramLimits;
-class DenseWeightsQ8;
 struct DeviceLora;
 struct DeviceAblation;
 } // namespace ninfer::models::inkling2
@@ -123,7 +122,7 @@ private:
     // The prefix-reuse snapshots' device-to-host copies (TextProgram::save_async), beside the forwards on stream_.
     cudaStream_t copy_stream_ = nullptr;
     struct Programs;
-    void build_programs(models::inkling2::ProgramLimits limits, std::unique_ptr<models::inkling2::DenseWeightsQ8>& dense,
+    void build_programs(models::inkling2::ProgramLimits limits,
                         const models::inkling2::VisionConfig* vision, bool dspark);
     std::unique_ptr<Programs> programs_;
     // --spec dflash2 --draft-model: the release read at startup, kept until the programs are built (each fit attempt

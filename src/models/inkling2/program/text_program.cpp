@@ -100,7 +100,7 @@ std::size_t forward_bytes(const TextConfig& c, std::int32_t cols, std::int32_t l
     // The attention: the projections (q, rel, gate, sink, and k and v with their dynamic rows, in the q call or their
     // own), the convolutions' outputs, the gated attention output and wo's; the split parts of a narrow call.
     const bool wide          = cols >= kTensorCoreMinColumns;
-    const bool dense_tc      = tc.dense && wide && (dense == nullptr || dense->form() != DenseForm::Q8All);
+    const bool dense_tc      = tc.dense && wide && (dense == nullptr || dense->form() != DenseQ8::All);
     const std::size_t widest = std::max(q, h);
     const std::size_t attention =
         normed + (2 * q + rel + c.heads + 2 * (kv + dyn)) * 4 * t + 2 * (kv + dyn) * 4 * t + 2 * kv * 4 * t + q * 2 * t + col +
@@ -256,9 +256,17 @@ std::vector<GlobalKvPool::Plane> global_kv_planes(const TextConfig& c, const Pro
     return planes;
 }
 
-TextProgram::TextProgram(const Model& model, ProgramLimits limits, cudaStream_t stream)
-    : model_(model), config_(model.config()), limits_(limits), stream_(stream),
-      workspace_(std::max(limits.min_workspace_bytes, workspace_bytes(model.config(), checked(limits), widest_expert_format(model)))) {
+// The loader's resident representation is authoritative. Diagnostic programs on a BF16
+// Model may also supply a Q8 copy for side-by-side comparisons.
+static ProgramLimits with_model_weights(const Model& model, ProgramLimits limits) {
+    if (model.dense_weights()) { limits.dense = model.dense_weights(); }
+    return limits;
+}
+
+TextProgram::TextProgram(const Model& model, ProgramLimits requested, cudaStream_t stream)
+    : model_(model), config_(model.config()), limits_(with_model_weights(model, std::move(requested))), stream_(stream),
+      workspace_(std::max(limits_.min_workspace_bytes, workspace_bytes(model.config(), checked(limits_), widest_expert_format(model)))) {
+    const auto& limits = limits_;
     const TextConfig& c = config_;
     const std::size_t kv = std::size_t(c.kv_heads) * c.head_dim, taps = c.conv_kernel_size - 1;
     const std::size_t local_cap = c.sliding_window - 1 + static_cast<std::size_t>(local_ring_chunk(limits.max_chunk));
@@ -802,26 +810,29 @@ Tensor TextProgram::project_inputs(std::span<const Tensor* const> inputs, std::s
 
 Tensor TextProgram::project(const Tensor& x, std::span<const WeightId> weights, std::span<const std::int32_t> rows) {
     const std::int32_t k = x.ne[0], cols = x.ne[1];
-    std::array<Tensor, ops::kProjectionMaxWeights> views;
-    std::array<const Tensor*, ops::kProjectionMaxWeights> pointers{};
     std::int32_t total = 0;
-    for (std::size_t i = 0; i < weights.size(); ++i) {
-        views[i]    = model_.tensor(weights[i], {k, rows[i]});
-        pointers[i] = &views[i];
-        total += rows[i];
-    }
+    for (const auto n : rows) { total += n; }
     Tensor out = workspace_.alloc(DType::FP32, {total, cols});
-    // A call runs over the re-encoding when every one of its weights has one (all or none, as the forms are made),
-    // at every width: --dense-q8 takes precedence over the tensor cores, so prefill and decode read the same weights.
-    if (limits_.dense != nullptr && limits_.dense->find(views[0].data) != nullptr) {
+    // The same quantized projection serves every width, including wide prefill.
+    if (limits_.dense != nullptr && limits_.dense->find(weights.front()) != nullptr) {
         std::array<ops::Q8Weight, ops::kProjectionMaxWeights> q8;
         for (std::size_t i = 0; i < weights.size(); ++i) {
-            const ops::Q8Weight* found = limits_.dense->find(views[i].data);
-            if (found == nullptr) { throw std::logic_error("inkling2: a projection call mixes re-encoded and BF16 weights"); }
+            const ops::Q8Weight* found = limits_.dense->find(weights[i]);
+            if (found == nullptr || found->k != k || found->rows != rows[i]) {
+                throw std::logic_error("inkling2: incompatible Q8 projection group");
+            }
             q8[i] = *found;
         }
         ops::projection_q8_fp32(x, std::span<const ops::Q8Weight>(q8.data(), weights.size()), out, stream_);
-    } else if (limits_.prefill_tc.dense && cols >= kTensorCoreMinColumns) {
+        return out;
+    }
+    std::array<Tensor, ops::kProjectionMaxWeights> views;
+    std::array<const Tensor*, ops::kProjectionMaxWeights> pointers{};
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        views[i]    = model_.tensor(weights[i], {k, rows[i]});
+        pointers[i] = &views[i];
+    }
+    if (limits_.prefill_tc.dense && cols >= kTensorCoreMinColumns) {
         const Tensor* input[] = {&x};
         ops::projection_tc_fp32(input, std::span<const Tensor* const>(pointers.data(), weights.size()), out, workspace_, stream_);
     } else {
@@ -949,7 +960,7 @@ Tensor TextProgram::visit(std::uint32_t v, const Tensor& cur, std::vector<Tensor
         const std::int32_t dyn_rows = i32(c.kv_heads) * k;
         // Separate k and v inputs at decode widths: every projection of the visit in one launch too (each row by its own
         // input, the same bits), unless the weights run over the 8-bit re-encoding.
-        const bool reencoded = limits_.dense != nullptr && limits_.dense->find(model_.tensor(w.q, {h, q}).data) != nullptr;
+        const bool reencoded = limits_.dense != nullptr && limits_.dense->find(w.q) != nullptr;
         const bool joint     = !one_input && cols <= 8 && !reencoded;
         Tensor pq;
         if (joint) {

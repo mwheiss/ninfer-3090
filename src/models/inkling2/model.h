@@ -1,7 +1,7 @@
 #pragma once
 
 // Written for NInfer-3090. Inkling-2-Mini's parameters bound from a v3 artifact (tools/convert/inkling2.py names
-// them), every one resident in device memory in the format the GGUF stored: BF16 matrices, FP32 vectors, norms,
+// them). Device weights include BF16 matrices, FP32 vectors, norms,
 // scales and the router, and per layer either one ggml_rec_nvfp4_nvfp4 expert bank with per-expert multipliers
 // or two BF16 expert banks. The pattern follows src/models/dsv4/model.h.
 
@@ -83,7 +83,14 @@ struct BoundWeight {
     WeightView view;
 };
 
-class LoadPlan;
+class DenseWeightsQ8;
+
+// One contiguous BF16 matrix as stored in the artifact, consumed a few rows at a time at load.
+struct DenseMatrixSource {
+    WeightId id;
+    std::uint64_t offset;
+    std::int32_t rows, cols;
+};
 
 class Model {
 public:
@@ -95,6 +102,8 @@ public:
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
     // A dense parameter as a device tensor of shape `ne` (ne[0] fastest), checked against the bound element count.
     [[nodiscard]] Tensor tensor(WeightId id, std::initializer_list<std::int32_t> ne) const;
+    [[nodiscard]] const DenseWeightsQ8* dense_weights() const noexcept { return dense_.get(); }
+    [[nodiscard]] std::vector<DenseMatrixSource> dense_sources(const artifact::Reader& reader, DenseQ8 form) const;
     // Layer `layer`'s routed experts as the moe_situ_experts bank view.
     [[nodiscard]] const ops::SituExpertBank& expert_bank(std::uint32_t layer) const { return banks_.at(layer); }
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept { return backing_.stats(); }
@@ -157,6 +166,8 @@ private:
     TextConfig config_;
     TextWeights weights_;
     std::vector<BoundWeight> bound_;
+    std::vector<WeightId> dense_projections_;
+    std::unique_ptr<DenseWeightsQ8> dense_;
     std::vector<ops::SituExpertBank> banks_;
     std::vector<DeviceBuffer> mxfp8_banks_; // one per MXFP8 layer: its four arrays
     std::vector<DeviceBuffer> bank_exponents_; // one per BF16-bank layer: SituExpertBank::row_exponents
@@ -176,6 +187,7 @@ struct LoadComponents {
     // kMxfp8AutoRoom of the device free; On always, Off never. Re-encoded banks are read from the file, never
     // uploaded as BF16; a bank whose values are not exactly MXFP8 values refuses the load.
     ExpertsMxfp8 experts_mxfp8 = ExpertsMxfp8::Auto;
+    DenseQ8 dense_q8 = DenseQ8::Off; // selected BF16 projections are read from the file directly into the Q8 encoder
 };
 
 // The device memory --mxfp8-experts auto keeps for the KV rings, workspace and drafter beside the BF16 weights.

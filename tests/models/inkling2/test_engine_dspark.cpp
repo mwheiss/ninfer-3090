@@ -417,30 +417,31 @@ int main() {
         return 1;
     }
     try { // after the Engines above are gone: one Engine at a time fits the card
-        // --dense-q8 head: the drafter proposes from the target's re-encoded head, so DSpark still yields the plain
-        // Engine's greedy tokens under that head and accepts drafts; the re-encoding is reported with the weights.
-        ninfer::EngineOptions q8_plain;
-        q8_plain.artifact_path = artifact_path;
-        q8_plain.max_context   = 4096;
-        q8_plain.dense_q8      = ninfer::DenseQ8::Head;
-        q8_plain.prefill_chunk_auto = true;
-        auto q8_spec           = q8_plain;
-        set_drafter(q8_spec.speculative);
-        q8_spec.speculative.draft_tokens = drafts;
-        ninfer::product::apply_speculative_defaults(q8_spec.speculative);
-        Run want;
-        {
-            ninfer::Engine engine(q8_plain);
-            want = run_all(engine, tokens);
-            check(engine.memory_summary().weights.capacity_bytes > bf16_weight_bytes,
-                  "the --dense-q8 head re-encoding is counted in the weights");
+        // Each form replaces device weights. A plain Engine and DSpark using the same form
+        // must still generate identical tokens, including when the head is shared with the drafter.
+        std::size_t previous_bytes = bf16_weight_bytes;
+        for (const auto form : {ninfer::DenseQ8::Head, ninfer::DenseQ8::All}) {
+            ninfer::EngineOptions options;
+            options.artifact_path = artifact_path;
+            options.max_context = 4096;
+            options.dense_q8 = form;
+            options.prefill_chunk_auto = true;
+            Run want;
+            {
+                ninfer::Engine engine(options);
+                want = run_all(engine, tokens);
+                const auto bytes = engine.memory_summary().weights.capacity_bytes;
+                check(bytes < previous_bytes, "resident dense weights must decrease from BF16 to Q8 head to Q8 all");
+                previous_bytes = bytes;
+            }
+            set_drafter(options.speculative);
+            options.speculative.draft_tokens = drafts;
+            ninfer::product::apply_speculative_defaults(options.speculative);
+            ninfer::Engine engine(options);
+            const Run got = run_all(engine, tokens);
+            check(got.tokens == want.tokens, "dense Q8: DSpark yields the plain Engine's greedy tokens");
+            check(got.rounds > 0 && got.accepted > 0, "dense Q8: the drafter using the target's head accepts tokens");
         }
-        ninfer::Engine engine(q8_spec);
-        const Run got = run_all(engine, tokens);
-        check(got.tokens == want.tokens, "--dense-q8 head: DSpark yields the plain Engine's greedy tokens");
-        check(got.rounds > 0 && got.accepted > 0, "--dense-q8 head: the drafts from the re-encoded head are accepted");
-        std::printf("--dense-q8 head: %llu rounds, %.2f drafts accepted per round\n", static_cast<unsigned long long>(got.rounds),
-                    got.rounds ? double(got.accepted) / got.rounds : 0.0);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;
