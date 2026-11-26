@@ -6,6 +6,7 @@
 #include "product/prompt_input/prompt_input.h"
 #include "product/speculative_options.h"
 #include "product/version/version.h"
+#include "runtime/engine/inkling2_artifact.h"
 
 #include "ninfer/engine.h"
 
@@ -372,11 +373,13 @@ int ninfer_cli_main(int argc, char** argv) {
         engine_options.prefill_a8               = cli.prefill_a8;
         engine_options.prefill_cublas           = cli.prefill_cublas;
         engine_options.prefill_cublas_projections = cli.prefill_cublas_projections;
-        // One CLI invocation owns exactly one request and needs neither history nor pause
-        // storage, so select those resource capacities explicitly.
+        // One CLI invocation owns one request. Disable history on every route and
+        // specify zero pause-storage capacity on the routes with configurable cache tiers.
         engine_options.context_cache.enabled             = false;
-        engine_options.context_cache.device_state_slots  = 0;
-        engine_options.context_cache.host_capacity_bytes = 0;
+        if (!ninfer::runtime::artifact_is_inkling2(engine_options.artifact_path)) {
+            engine_options.context_cache.device_state_slots  = 0;
+            engine_options.context_cache.host_capacity_bytes = 0;
+        }
         engine_options.startup_observer                  = startup_log.observer();
 
         ninfer::Engine engine(std::move(engine_options));

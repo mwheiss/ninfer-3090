@@ -14,6 +14,7 @@
 #include "models/inkling2/model.h"
 #include "ninfer/types.h"
 #include "runtime/contract/request.h"
+#include "runtime/engine/inkling2_artifact.h"
 
 #include <array>
 #include <atomic>
@@ -159,8 +160,5 @@ private:
     std::array<std::chrono::steady_clock::time_point, kMaximumInkling2Concurrency> lane_first_token_{};
     std::thread thread_;
 };
-
-// True when the artifact's text component is Inkling-2.
-[[nodiscard]] bool artifact_is_inkling2(const std::filesystem::path& artifact) noexcept;
 
 } // namespace ninfer::runtime
