@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -316,8 +317,8 @@ int run() {
     }
 
     options.scoring_decode_window = kDecodeWindow;
-    ninfer::Engine engine(options);
-    const auto& effective = engine.options();
+    std::optional<ninfer::Engine> engine(std::in_place, options);
+    const auto& effective = engine->options();
     if (effective.max_concurrency != 1 || effective.prefill_chunk != 1024 ||
         effective.kv_capacity.mode != ninfer::KvCapacityMode::Explicit ||
         effective.kv_capacity.explicit_tokens != effective.max_context ||
@@ -329,10 +330,10 @@ int run() {
         return 1;
     }
 
-    const std::vector<ninfer::TokenId> tokens = make_tokens(engine);
-    const std::vector<float> all      = engine.score_tokens(tokens, 1);
-    const std::vector<float> suffix   = engine.score_tokens(tokens, 513);
-    const std::vector<float> repeated = engine.score_tokens(tokens, 513);
+    const std::vector<ninfer::TokenId> tokens = make_tokens(*engine);
+    const std::vector<float> all      = engine->score_tokens(tokens, 1);
+    const std::vector<float> suffix   = engine->score_tokens(tokens, 513);
+    const std::vector<float> repeated = engine->score_tokens(tokens, 513);
     if (all.size() != 1536 || suffix.size() != 1024 || repeated.size() != suffix.size()) {
         std::cerr << "causal scoring returned an invalid result shape\n";
         return 1;
@@ -363,18 +364,20 @@ int run() {
     const std::vector<ninfer::TokenId> half(tokens.begin(), tokens.begin() + 769);
     constexpr std::uint32_t kFirstTarget = 513;
     int failures                         = 0;
-    failures += decode_phase_matches_prefill(engine, half, kFirstTarget);
-    failures += decode_windows_agree(engine, half, kFirstTarget);
-    failures += row_sink_sees_every_target(engine, half, kFirstTarget);
+    failures += decode_phase_matches_prefill(*engine, half, kFirstTarget);
+    failures += decode_windows_agree(*engine, half, kFirstTarget);
+    failures += row_sink_sees_every_target(*engine, half, kFirstTarget);
     failures += expect_invalid("a Decode window wider than the planned one", [&] {
-        return engine.score_tokens(half, kFirstTarget, decode(kDecodeWindow + 1), nullptr);
+        return engine->score_tokens(half, kFirstTarget, decode(kDecodeWindow + 1), nullptr);
     });
     failures += expect_invalid("a row sink with the Prefill phase", [&] {
         RecordingSink sink;
         sink.tokens = &half;
-        return engine.score_tokens(half, kFirstTarget, ScoringOptions{}, &sink);
+        return engine->score_tokens(half, kFirstTarget, ScoringOptions{}, &sink);
     });
     if (failures != 0) { return 1; }
+    // Release the first model before the per-layer checks load their own variants.
+    engine.reset();
     failures += per_layer_cache(options, half, kFirstTarget);
     if (failures != 0) { return 1; }
     std::cout << "OK causal_score_real\n";
