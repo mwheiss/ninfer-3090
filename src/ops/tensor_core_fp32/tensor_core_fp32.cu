@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <vector>
 #include <mutex>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -69,6 +70,27 @@ __device__ int scale_exponent(float absmax) {
     int x = 0;
     (void)frexpf(absmax, &x); // absmax = f 2^x, f in [0.5, 1)
     return 15 - x;
+}
+
+// One CTA expands a row of the resident Q8 codes. Scale using the actual decoded absmax:
+// a large scale in an all-zero group must not erase small values in a different group.
+__global__ void __launch_bounds__(kThreads)
+q8_rows_to_f16(const std::int8_t* __restrict__ values, const __half* __restrict__ scales, int k,
+               __half* __restrict__ dst, float* __restrict__ inverse) {
+    __shared__ float reduction[kThreads / 32];
+    const auto offset = static_cast<std::int64_t>(blockIdx.x) * k;
+    const auto* q = values + offset;
+    const auto* d = scales + offset / 32;
+    float largest = 0.0F;
+    for (int i = threadIdx.x; i < k; i += kThreads) {
+        largest = fmaxf(largest, fabsf(static_cast<float>(q[i]) * __half2float(d[i / 32])));
+    }
+    const int exponent = scale_exponent(block_max(largest, reduction));
+    for (int i = threadIdx.x; i < k; i += kThreads) {
+        const float value = static_cast<float>(q[i]) * __half2float(d[i / 32]);
+        dst[offset + i] = __float2half_rn(ldexpf(value, exponent));
+    }
+    if (threadIdx.x == 0) { inverse[blockIdx.x] = ldexpf(1.0F, -exponent); }
 }
 
 // One block per row of n BF16 values: FP16(v 2^e) and 2^-e; with `inexact`, counts the values not carried exactly.
@@ -150,6 +172,53 @@ unscale(float* __restrict__ out, std::int64_t ld, int rows, const float* __restr
     float* p = out + static_cast<std::int64_t>(t) * ld + r;
     *p = *p * row_inverse[r] * col_inverse[t];
 }
+
+// All Inkling attention matrices fit in one tile. A wide vocabulary head reuses this slab.
+constexpr int kQ8TileRows = 4096;
+
+// Both weight formats borrow the same scratch layout. One tile can be overwritten after its
+// GEMM and unscale because all three operations use the caller's stream.
+struct StagedProjection {
+    StagedProjection(DeviceArena& arena, int k, int cols, int rows, cudaStream_t stream)
+        : k(k), cols(cols), stream(stream),
+          weights(static_cast<__half*>(arena.alloc_bytes(static_cast<std::size_t>(rows) * k * 2).data)),
+          winv(static_cast<float*>(arena.alloc_bytes(static_cast<std::size_t>(rows) * sizeof(float)).data)),
+          input(static_cast<__half*>(arena.alloc_bytes(static_cast<std::size_t>(cols) * k * 2).data)),
+          xinv(static_cast<float*>(arena.alloc_bytes(static_cast<std::size_t>(cols) * sizeof(float)).data)) {
+        void* scratch = arena.alloc_bytes(kCublasWorkspaceBytes).data;
+        blas = handle();
+        check_blas(cublasSetStream(blas, stream), "cublasSetStream");
+        check_blas(cublasSetWorkspace(blas, scratch, kCublasWorkspaceBytes), "cublasSetWorkspace");
+    }
+
+    void stage_input(const Tensor& x) const {
+        bf16_rows_to_f16<<<cols, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(x.data), k, k, input, xinv, nullptr);
+        check_launch("projection_tc_fp32");
+    }
+
+    void multiply(float* out, int ldc, int rows) const {
+        const float one = 1.0F, zero = 0.0F;
+        check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, cols, k, &one, weights, CUDA_R_16F, k,
+                                input, CUDA_R_16F, k, &zero, out, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT_TENSOR_OP), "cublasGemmEx");
+        // CUDA grid.y is limited to 65,535; the output retains the full concatenated stride.
+        for (int first = 0; first < cols;) {
+            const int count = std::min(65535, cols - first);
+            unscale<<<dim3((rows + kThreads - 1) / kThreads, count), kThreads, 0, stream>>>(
+                out + static_cast<std::int64_t>(first) * ldc, ldc, rows, winv, xinv + first);
+            check_launch("projection_tc_fp32");
+            first += count;
+        }
+    }
+
+    int k, cols;
+    cudaStream_t stream;
+    __half* weights;
+    float* winv;
+    __half* input;
+    float* xinv;
+    cublasHandle_t blas;
+};
 
 std::size_t aligned(std::size_t n) { return (n + 255) / 256 * 256; }
 
@@ -666,32 +735,58 @@ void projection_tc_fp32(std::span<const Tensor* const> inputs, std::span<const T
     }
     require(out.dtype == DType::FP32 && out.ne[0] == total && out.ne[1] == cols && out.is_contiguous(), op, "out must be contiguous FP32 [sum N, T]");
     const auto scope = workspace.scope();
-    auto* w16  = static_cast<__half*>(workspace.alloc_bytes(static_cast<std::size_t>(widest) * k * 2).data);
-    auto* winv = static_cast<float*>(workspace.alloc_bytes(static_cast<std::size_t>(widest) * 4).data);
-    auto* x16  = static_cast<__half*>(workspace.alloc_bytes(static_cast<std::size_t>(cols) * k * 2).data);
-    auto* xinv = static_cast<float*>(workspace.alloc_bytes(static_cast<std::size_t>(cols) * 4).data);
-    void* blas_ws = workspace.alloc_bytes(kCublasWorkspaceBytes).data;
-    cublasHandle_t h = handle();
-    check_blas(cublasSetStream(h, stream), "cublasSetStream");
-    check_blas(cublasSetWorkspace(h, blas_ws, kCublasWorkspaceBytes), "cublasSetWorkspace");
-    const float one = 1.0F, zero = 0.0F;
+    StagedProjection staged(workspace, k, cols, widest, stream);
     std::int32_t row = 0;
     for (std::size_t i = 0; i < weights.size(); ++i) {
         if (i == 0 || inputs.size() > 1) {
-            bf16_rows_to_f16<<<cols, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(inputs[inputs.size() > 1 ? i : 0]->data), k, k, x16,
-                                                            xinv, nullptr);
-            check_launch(op);
+            staged.stage_input(*inputs[inputs.size() > 1 ? i : 0]);
         }
         const std::int32_t n = weights[i]->ne[1];
-        bf16_rows_to_f16<<<n, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(weights[i]->data), k, k, w16, winv, nullptr);
+        bf16_rows_to_f16<<<n, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(weights[i]->data), k, k, staged.weights, staged.winv, nullptr);
         check_launch(op);
         float* c = static_cast<float*>(out.data) + row;
-        check_blas(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, cols, k, &one, w16, CUDA_R_16F, k, x16, CUDA_R_16F, k, &zero, c, CUDA_R_32F,
-                                total, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                   "cublasGemmEx");
-        unscale<<<dim3((n + kThreads - 1) / kThreads, cols), kThreads, 0, stream>>>(c, total, n, winv, xinv);
-        check_launch(op);
+        staged.multiply(c, total, n);
         row += n;
+    }
+}
+
+std::size_t projection_q8_tc_workspace_bytes(std::int32_t k, std::int32_t max_rows, std::int32_t cols) {
+    require(k > 0 && k % 32 == 0 && max_rows > 0 && cols > 0, "projection_tc_fp32 (Q8)", "invalid workspace dimensions");
+    return projection_tc_workspace_bytes(k, std::min(max_rows, kQ8TileRows), cols);
+}
+
+void projection_tc_fp32(const Tensor& x, std::span<const Q8Weight> weights, Tensor& out,
+                        DeviceArena& workspace, cudaStream_t stream) {
+    const char* op = "projection_tc_fp32 (Q8)";
+    const int k = x.ne[0], cols = x.ne[1];
+    require(x.data && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[2] == 1 && x.ne[3] == 1 &&
+                k > 0 && k % 32 == 0 && cols > 0, op, "expected contiguous BF16 [K, T] with 32-value groups");
+    require(!weights.empty() && weights.size() <= kProjectionMaxWeights, op, "invalid Q8 matrix count");
+    int total = 0, widest = 0;
+    for (const Q8Weight& w : weights) {
+        require(w.values && w.scales && w.k == k && w.rows > 0 && w.rows <= std::numeric_limits<int>::max() - total,
+                op, "invalid Q8 matrix or concatenated row count");
+        total += w.rows;
+        widest = std::max(widest, w.rows);
+    }
+    require(out.data && out.dtype == DType::FP32 && out.is_contiguous() && out.ne[0] == total && out.ne[1] == cols &&
+                out.ne[2] == 1 && out.ne[3] == 1, op, "expected contiguous FP32 [sum N, T] output");
+    const auto scope = workspace.scope();
+    const int tile_rows = std::min(widest, kQ8TileRows);
+    StagedProjection staged(workspace, k, cols, tile_rows, stream);
+    staged.stage_input(x);
+    int output_row = 0;
+    for (const Q8Weight& w : weights) {
+        for (int first = 0; first < w.rows;) {
+            const int rows = std::min(w.rows - first, tile_rows);
+            const auto offset = static_cast<std::size_t>(first) * k;
+            q8_rows_to_f16<<<rows, kThreads, 0, stream>>>(w.values + offset,
+                static_cast<const __half*>(w.scales) + offset / 32, k, staged.weights, staged.winv);
+            check_launch(op);
+            staged.multiply(static_cast<float*>(out.data) + output_row, total, rows);
+            output_row += rows;
+            first += rows;
+        }
     }
 }
 

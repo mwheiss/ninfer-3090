@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/moe_situ.h"
+#include "ninfer/ops/projection_fp32.h"
 
 #include <cuda_runtime.h>
 
@@ -30,6 +31,21 @@ namespace ninfer::ops {
  */
 [[nodiscard]] std::size_t projection_tc_workspace_bytes(std::int32_t k, std::int32_t max_rows, std::int32_t cols);
 void projection_tc_fp32(std::span<const Tensor* const> inputs, std::span<const Tensor* const> weights, Tensor& out,
+                        DeviceArena& workspace, cudaStream_t stream);
+
+/**
+ * Q8-weight overload of projection_tc_fp32. One contiguous BF16 input [K, T] is shared by
+ * up to kProjectionMaxWeights matrices, K divisible by 32. A weight element represents
+ * int8_code * FP16 group_scale. Each decoded row and each input column are normalized by
+ * their own power of two, rounded to FP16, multiplied with FP32 accumulation, then unscaled.
+ * Rounding the decoded Q8 values and changing reduction order can change the scalar Q8 result.
+ * Outputs are concatenated in the supplied matrix order, FP32 [sum N_i, T].
+ * The caller supplies projection_q8_tc_workspace_bytes(K, max N_i, T) transient bytes.
+ * Row tiling bounds weight staging even for a vocabulary head. The inputs are read-only and
+ * must not alias the output or workspace. All work is ordered on stream.
+ */
+[[nodiscard]] std::size_t projection_q8_tc_workspace_bytes(std::int32_t k, std::int32_t max_rows, std::int32_t cols);
+void projection_tc_fp32(const Tensor& x, std::span<const Q8Weight> weights, Tensor& out,
                         DeviceArena& workspace, cudaStream_t stream);
 
 /**

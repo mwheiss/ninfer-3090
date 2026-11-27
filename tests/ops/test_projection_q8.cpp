@@ -4,9 +4,11 @@
 // its position) and the segment concatenation.
 
 #include "ninfer/ops/projection_fp32.h"
+#include "ninfer/ops/tensor_core_fp32.h"
 
 #include "core/tensor.h"
 #include "ops/op_tester.h"
+#include "ops/projection_q8_postscale.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -74,6 +76,122 @@ Encoded encode(const std::vector<std::uint16_t>& w, int k, int rows) {
     }
     (void)k, (void)rows;
     return e;
+}
+
+// Independent oracle for the Q8 tensor-core path: decode the supplied codes/scales and
+// multiply in FP64. Separately account for rounding both normalized operands to FP16.
+void run_tensor_core(int k, const std::vector<int>& rows, int columns) {
+    using ninfer::DeviceBuffer;
+    std::vector<std::vector<std::int8_t>> codes;
+    std::vector<std::vector<__half>> scales;
+    std::vector<DeviceBuffer> device_weights;
+    std::vector<ninfer::ops::Q8Weight> weights;
+    int total = 0;
+    for (int n : rows) {
+        auto& q = codes.emplace_back(static_cast<std::size_t>(k) * n);
+        auto& scale = scales.emplace_back(q.size() / 32);
+        for (int r = 0; r < n; ++r) {
+            const std::size_t first = static_cast<std::size_t>(r) * k;
+            for (int i = 0; i < k; ++i) {
+                const bool zero = r == 0 || (r == 2 && i / 32 == 2);
+                q[first + i] = zero ? 0 : static_cast<std::int8_t>((i * 37 + r * 73 + total) % 256 - 128);
+            }
+            for (int g = 0; g < k / 32; ++g) {
+                const float mantissa = 1.0F + ((43 * g + 19 * r) % 997) * 0x1p-10F;
+                const float mag = mantissa * (r == 1 ? 2048.0F : r == 2 ? 0x1p-20F : 0.015625F);
+                // Only decoded values determine the row exponent, including an all-zero group with a large scale.
+                scale[first / 32 + g] = __float2half_rn(r == 2 && g == 2 ? 32768.0F : g % 13 == 5 ? 0.0F : mag);
+            }
+        }
+        auto& dq = device_weights.emplace_back(q.size());
+        dq.copy_from_host(q.data(), q.size());
+        const auto* qptr = static_cast<std::int8_t*>(dq.p);
+        auto& ds = device_weights.emplace_back(scale.size() * sizeof(__half));
+        ds.copy_from_host(scale.data(), ds.bytes);
+        weights.push_back({qptr, ds.p, k, n});
+        total += n;
+    }
+    std::vector<std::uint16_t> x(static_cast<std::size_t>(k) * columns);
+    for (int t = 0; t < columns; ++t) {
+        for (int i = 0; i < k; ++i) {
+            float v = ((i * 13 + t * 7) % 73 - 36) * 0.03125F;
+            if (t == 0) { v = 0; }
+            else if (t == 1) { v *= 0x1p20F; }
+            else if (t == 2 && i % 31 == 0) { v *= 0x1p-40F; }
+            x[static_cast<std::size_t>(t) * k + i] = f32_to_bf16(v);
+        }
+    }
+    DeviceBuffer dx(x.size() * sizeof(std::uint16_t));
+    dx.copy_from_host(x.data(), dx.bytes);
+    DeviceBuffer dy(static_cast<std::size_t>(total) * columns * sizeof(float));
+    Tensor input(dx.p, DType::BF16, {k, columns}), output(dy.p, DType::FP32, {total, columns});
+    const auto capacity = ninfer::ops::projection_q8_tc_workspace_bytes(k, *std::max_element(rows.begin(), rows.end()), columns);
+    ninfer::DeviceArena workspace(capacity);
+    ninfer::ops::projection_tc_fp32(input, weights, output, workspace, nullptr);
+    check(workspace.used() == 0, "FP16 projection scratch must be released on return");
+    const auto values = host(static_cast<const float*>(dy.p), static_cast<std::size_t>(total) * columns);
+    ninfer::test::projection_q8_postscale(input, weights, output, workspace, nullptr);
+    const auto grouped = host(static_cast<const float*>(dy.p), static_cast<std::size_t>(total) * columns);
+    const auto exponent = [](double maximum) {
+        int e = 0;
+        std::frexp(maximum, &e);
+        return maximum == 0 ? 0 : 15 - e;
+    };
+    const auto half_value = [](float v, int e) {
+        return std::ldexp(static_cast<double>(__half2float(__float2half_rn(std::ldexp(v, e)))), -e);
+    };
+    double worst = 0, staged_sse = 0, group_sse = 0, reference_norm = 0;
+    int offset = 0;
+    // Include segment edges, the second tile and the last output column of a split launch.
+    for (std::size_t s = 0; s < rows.size(); ++s) {
+        for (int r : {0, 1, 2, rows[s] / 2, 4095, 4096, rows[s] - 1}) {
+            if (r >= rows[s]) { continue; }
+            const auto wi = static_cast<std::size_t>(r) * k;
+            const auto weight = [&](int i) {
+                return codes[s][wi + i] * __half2float(scales[s][(wi + i) / 32]);
+            };
+            double wmax = 0;
+            for (int i = 0; i < k; ++i) { wmax = std::max(wmax, std::fabs(double(weight(i)))); }
+            for (int t : {0, 1, 2, columns / 2, columns - 1}) {
+                const auto xi = static_cast<std::size_t>(t) * k;
+                double xmax = 0;
+                for (int i = 0; i < k; ++i) { xmax = std::max(xmax, std::fabs(double(bf16_to_f32(x[xi + i])))); }
+                const int ew = exponent(wmax), ex = exponent(xmax);
+                double exact = 0, staged = 0, sum_abs = 0, cast_error = 0, group_exact = 0, group_abs = 0;
+                float serial = 0;
+                for (int i = 0; i < k; ++i) {
+                    const float a = weight(i), b = bf16_to_f32(x[xi + i]);
+                    const double carried_x = half_value(b, ex);
+                    const double real = double(a) * b, carried = half_value(a, ew) * carried_x;
+                    group_exact += double(a) * carried_x;
+                    group_abs += std::abs(double(a) * carried_x);
+                    serial = std::fma(a, b, serial);
+                    exact += real; staged += carried; sum_abs += std::abs(carried); cast_error += std::abs(carried - real);
+                }
+                const double got = values[static_cast<std::size_t>(t) * total + offset + r];
+                const double accumulation = (k * 0x1p-22 + 0x1p-23) * sum_abs;
+                if (!std::isfinite(got) || std::abs(got - staged) > accumulation ||
+                    std::abs(got - exact) > cast_error + accumulation) {
+                    check(false, "tensor-core Q8 outside independent staged/decoded FP64 bounds");
+                    return;
+                }
+                const double postscaled = grouped[static_cast<std::size_t>(t) * total + offset + r];
+                if (!std::isfinite(postscaled) || std::abs(postscaled - group_exact) > (k * 0x1p-22 + 0x1p-23) * group_abs) {
+                    check(false, "group postscale outside FP64 bound for exact codes and carried input");
+                    return;
+                }
+                staged_sse += (got - serial) * (got - serial);
+                group_sse += (postscaled - serial) * (postscaled - serial);
+                reference_norm += double(serial) * serial;
+                if (sum_abs > 0) { worst = std::max(worst, std::abs(got - exact) / sum_abs); }
+            }
+        }
+        offset += rows[s];
+    }
+    std::printf("tensor-core Q8 K %d, rows %d, T %d: worst sampled error/sum_abs %.3g, scratch %zu bytes\n",
+                k, total, columns, worst, capacity);
+    std::printf("relative L2 vs serial FP32: staged %.3g, group postscale %.3g\n",
+                std::sqrt(staged_sse / reference_norm), std::sqrt(group_sse / reference_norm));
 }
 
 void run(int k, std::vector<int> rows, int columns, std::uint32_t seed) {
@@ -200,7 +318,7 @@ void run_wide() {
     cudaFree(dw), cudaFree(values), cudaFree(scales), cudaFree(dx), cudaFree(dout), cudaFree(single);
 }
 
-// NINFER_Q8_BENCH: T = 1 timings of Inkling-2's decode shapes (BF16 projection_fp32 against projection_q8_fp32).
+// NINFER_Q8_BENCH times decode shapes at T = 1 and wide attention projections at T = 2048.
 void bench() {
     const int shapes[][2] = {{2304, 6562}, {2304, 2048}, {2304, 1024}, {3072, 2304}, {2304, 201024}};
     cudaEvent_t a, b;
@@ -231,8 +349,26 @@ void bench() {
         const double q  = time([&] { ninfer::ops::projection_q8_fp32(tx, std::span(&q8, 1), to, nullptr); });
         std::printf("K %d N %d: BF16 %.1f us (%.0f GB/s), Q8 %.1f us (%.0f GB/s)\n", k, n, bf, 2.0 * k * n / bf / 1e3, q,
                     (k * n * 1.0625) / q / 1e3);
+        if (n <= 8192) {
+            constexpr int cols = 2048;
+            std::vector<std::uint16_t> wide_x(static_cast<std::size_t>(k) * cols, f32_to_bf16(1.0F));
+            ninfer::DeviceBuffer xbuf(wide_x.size() * sizeof(std::uint16_t)), ybuf(static_cast<std::size_t>(n) * cols * sizeof(float));
+            xbuf.copy_from_host(wide_x.data(), xbuf.bytes);
+            Tensor wx(xbuf.p, DType::BF16, {k, cols}), wy(ybuf.p, DType::FP32, {n, cols});
+            ninfer::DeviceArena scratch(std::max(ninfer::ops::projection_tc_workspace_bytes(k, n, cols),
+                                                 ninfer::ops::projection_q8_tc_workspace_bytes(k, n, cols)));
+            const Tensor* inputs[] = {&wx};
+            const double scalar = time([&] { ninfer::ops::projection_q8_fp32(wx, std::span(&q8, 1), wy, nullptr); });
+            const double tc = time([&] { ninfer::ops::projection_tc_fp32(wx, std::span(&q8, 1), wy, scratch, nullptr); });
+            const double post = time([&] { ninfer::test::projection_q8_postscale(wx, std::span(&q8, 1), wy, scratch, nullptr); });
+            const double bf_tc = time([&] { ninfer::ops::projection_tc_fp32(inputs, ws, wy, scratch, nullptr); });
+            std::printf("K %d N %d T %d: Q8 scalar %.1f us, Q8 staged TC %.1f us, Q8 postscale %.1f us, BF16 TC %.1f us\n",
+                        k, n, cols, scalar, tc, post, bf_tc);
+        }
         cudaFree(dw), cudaFree(dx), cudaFree(values), cudaFree(scales), cudaFree(out);
     }
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
 }
 
 } // namespace
@@ -249,6 +385,12 @@ int main() {
         run(2304, {29, 40}, 19, 4); // past one CTA's 8 columns
         run(32, {5}, 2, 5);
         run_wide();
+        run_tensor_core(32, {17, 4103, 5}, 67);           // non-aligned segments and a tile tail
+        run_tensor_core(32, {5}, 65537);                  // final columns after grid.y's limit
+        run_tensor_core(2304, {3072, 384, 3072, 24, 1024, 1024}, 128);
+        run_tensor_core(3072, {2304}, 64);
+        check(ninfer::ops::projection_q8_tc_workspace_bytes(2304, 201024, 128) < (64U << 20),
+              "the vocabulary head must fit bounded transient staging");
         // Refusals.
         bool refused = false;
         try {

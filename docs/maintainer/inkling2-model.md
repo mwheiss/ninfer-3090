@@ -1013,7 +1013,7 @@ default runs the BF16 weights exactly) changes the target's logits (KLD below), 
 default's. It re-encodes BF16
 dense weights at load with Q8_0's values (`ops::quantize_q8_g32`: per 32 values of a row d = amax / 127 as FP16 and
 int8 codes, ggml's `quantize_row_q8_0_ref` rounding; 8.5 bits a weight; the artifact is unchanged).
-`ops::projection_q8_fp32` runs them with BF16 activations and FP32 sums (oracle `ninfer_projection_q8_test`). `head`
+The projections take BF16 activations and produce FP32 sums (oracle `ninfer_projection_q8_test`). `head`
 re-encodes the LM head (926 MB of BF16 read per token becomes 492 MB); `all` also re-encodes every attention
 projection (q, rel, gate, sink, k, v, the dynamic-tap projections and the output; 3.52 GB a token becomes 1.87 GB).
 The experts are NVFP4 already, and the controllers, router and convolutions stay as they are.
@@ -1028,16 +1028,81 @@ serving does not stream dense weights over PCIe. Context fitting runs after the 
 On one RTX 3090 at 290 W, the Q8 artifact with MXFP8 experts, RK4V4 global KV, adaptive
 DSpark and overlay vision used 16.75 GiB of device weights with `--dense-q8 all`.
 At the same settings the earlier Q8 loader used 18.81 GiB and the original dense BF16
-path used 17.72 GiB. All 200,058 target logits at 116 teacher-forced positions matched
+path used 17.72 GiB. With the scalar Q8 projection, all 200,058 target logits at 116 teacher-forced positions matched
 the earlier Q8 loader bit for bit, including 2,048-column prefill and four-column
 verification calls. BF16 and Q8 agreed on the top token at 115 of those positions.
-Median cold prefill over three 15,203-token requests was 1,218 tok/s for this loader,
-1,226 for the earlier Q8 loader and 2,518 for BF16 dense. The tensor-core BF16 and
-quantized projection paths have different prefill throughput.
+At commit `017eeae7d`, wide Q8 projections still used the scalar kernel. Median cold prefill over
+three 15,203-token requests was 1,218 tok/s there, 1,226 with the earlier Q8 loader and
+2,518 with BF16 dense.
+
+With tensor-core prefill enabled (the default), projections with 64 or more input columns
+expand the resident signed codes and their FP16 group scales into transient FP16 row tiles.
+The input columns and decoded weight rows each use a power-of-two normalization. cuBLAS
+multiplies the staged operands with FP32 accumulation, and the output is unscaled. The
+workspace is reused across layers and tiles; even a full vocabulary projection stages
+at most 4,096 rows at once. Q8 remains the only resident representation of these projections.
+Decode, short DSpark verification and `--prefill-math fp32` use the scalar Q8 projection.
+The extra FP16 rounding and GEMM reduction order can change prefills and subsequent tokens.
+
+**RTX 3090 prefill qualification (290 W, chunk 2,048, adaptive DSpark).** A CUPTI
+trace of two 2,048-token prefills found 304 wide scalar Q8 projections taking 1.819 s of
+3.249 s in device kernels. The staged route ran those projections with tensor-op GEMMs;
+704 Q8-to-FP16 staging kernels took 13 ms. Total kernel time dropped to 1.477 s
+(BF16 dense: 1.498 s). The two single-column vocabulary projections still ran scalar.
+
+| Dense projection path | Cold prefill at 15,203 tokens (tok/s) | Cold prefill at 33,217 (tok/s) | Short-prompt DSpark decode (tok/s) |
+|---|---:|---:|---:|
+| Scalar Q8 before this change | 1,202 | 1,143 | 108.6 |
+| Staged Q8 tensor cores | 2,469 | 2,268 | 105.9 |
+| Integer tensor cores with group post-scaling (experiment) | 1,783 | 1,672 | 111.6 |
+| BF16 dense tensor cores | 2,444 | 2,212 | 99.5 |
+
+The short-prompt decode comparison used identical generated tokens for the three Q8
+paths. Adaptive drafting uses round timings, so the decode rates vary across runs.
+All Q8 paths held 16.75 GiB of weights. The 15K Q8 scalar/staged comparison used six
+cold requests per route in counterbalanced order; the BF16 and grouped controls used three.
+In a separate target-only control, both builds decoded the same 256 tokens from identical
+prefix state. Scalar and staged builds measured 112.84 and 112.77 tok/s at a 2,048-token
+prefix, and 106.53 and 106.47 tok/s at a 16,384-token prefix. Final logits matched bit for bit.
+
+**Source of the numerical difference.** On six real projections (Q, K, attention output,
+sink, relative bias and sampled vocabulary rows), all 3,735,552 captured BF16 input
+values survived the normalized FP16 conversion exactly. Of 26,892,288 decoded Q8
+weights, 22,320,270 changed on rounding to FP16. Against a serial FP32 FMA reference
+on 25,152 sampled matrix outputs, relative L2 error was 7.31e-7 for scalar Q8 and
+1.09e-4 with FP16 staging. Holding accumulation order fixed while rounding just the
+weights reproduced almost all the difference (99.96% signed contribution to the
+squared staged-minus-scalar change). Inverse power-of-two scaling was reversible on
+these outputs.
+
+The codes themselves fit FP16 exactly. Each output is a sum over 32-value groups,
+with a separate stored scale for each output row and group. None of 10,904 sampled
+real rows had a single scale across K. A fused WMMA experiment stages integer codes,
+forms the unscaled 32-term partials with FP32 accumulation and applies each group's
+scale in FP32. Its relative L2 error against the same FP32 reference was 7.39e-7.
+This comparison is available in `ninfer_projection_q8_test`; `NINFER_Q8_BENCH=1`
+also times the scalar, staged and group-postscale routes.
+
+Whole-model results on 1,164 teacher-forced positions from technical prose, C++ and
+structured records tell a different story from the isolated projections. With RK4V4 KV,
+KL(scalar Q8 || staged Q8) averaged 0.00628 nats (p99 0.0688, max 0.605), with
+1,130 matching top tokens. KL(scalar Q8 || group postscale) averaged 0.00658
+(p99 0.0894, max 0.545), with 1,127 matching top tokens. On this sample the staged
+route was faster and the extra projection fidelity did not improve agreement at the
+logits. Both paths use the same resident Q8 codes and group scales.
+
+A separate 256-token prompt isolated the effect of expert routing and KV precision.
+All variants used the same scalar vocabulary head at 64 sampled positions. With RK4V4
+KV, replaying the scalar run's expert IDs and mixing weights at every layer visit
+reduced the staged path's mean KL from 0.00449 to 0.000190. For the group-postscale
+path it fell from 0.0132 to 0.000174. With FP16 KV and routing fixed, the respective
+means were 0.00000497 and 0.00000483. Replaying the scalar run's own routing produced
+identical logits. The cache format and expert routing both amplified small projection
+differences on this prompt.
 
 For a long-context single stream with cached turns on this card, add these options to
 `ninfer-serve` with the Inkling artifact. The fixed floor avoids probing larger allocations
-at startup. The 520 MiB startup reserve allows for first-request, image and transient allocations.
+at startup. The startup reserve allows for first-request, image and transient allocations.
 Check free memory during real requests when choosing a reserve for another card or workload.
 
 ```sh

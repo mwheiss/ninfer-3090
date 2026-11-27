@@ -208,11 +208,16 @@ ninfer_add_op_test(ninfer_engram_gate_inject_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engram_gate_inject.cpp"
   LIBRARIES ninfer_ops)
 
-foreach(op IN ITEMS ple projection_fp32 projection_q8 requantize rows)
+foreach(op IN ITEMS ple projection_fp32 requantize rows)
   ninfer_add_op_test(ninfer_${op}_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+
+# The integer/post-scale tensor-core comparison is confined to the test and its optional benchmark.
+ninfer_add_op_test(ninfer_projection_q8_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_projection_q8.cpp" "${CMAKE_CURRENT_LIST_DIR}/projection_q8_postscale.cu"
+  LIBRARIES ninfer_ops)
 
 # Query-sparse attention: index query, pooled keys, block selection and attention, each against its
 # FP64 or exact oracle. `--small` runs the quick subset used under compute-sanitizer.

@@ -100,12 +100,15 @@ std::size_t forward_bytes(const TextConfig& c, std::int32_t cols, std::int32_t l
     // The attention: the projections (q, rel, gate, sink, and k and v with their dynamic rows, in the q call or their
     // own), the convolutions' outputs, the gated attention output and wo's; the split parts of a narrow call.
     const bool wide          = cols >= kTensorCoreMinColumns;
-    const bool dense_tc      = tc.dense && wide && (dense == nullptr || dense->form() != DenseQ8::All);
+    const bool q8_attention = dense != nullptr && dense->form() == DenseQ8::All;
     const std::size_t widest = std::max(q, h);
+    const auto projection_workspace = [](bool q8, int k, int rows, int tcols) {
+        return q8 ? ops::projection_q8_tc_workspace_bytes(k, rows, tcols) : ops::projection_tc_workspace_bytes(k, rows, tcols);
+    };
     const std::size_t attention =
         normed + (2 * q + rel + c.heads + 2 * (kv + dyn)) * 4 * t + 2 * (kv + dyn) * 4 * t + 2 * kv * 4 * t + q * 2 * t + col +
         ops::low_rank_update_fp32_batch_workspace_bytes(5, cols) + // a LoRA's projections (selected or not: a few hundred KB)
-        (dense_tc ? ops::projection_tc_workspace_bytes(i32(widest), i32(widest), cols) : 0) +
+        (tc.dense && wide ? projection_workspace(q8_attention, i32(widest), i32(widest), cols) : 0) +
         (split ? ops::relative_bias_attention_split_bytes({i32(c.heads), i32(c.kv_heads), i32(c.head_dim), i32(c.d_rel), 0},
                                                           std::min(cols, ops::kSplitMaxColumns),
                                                           std::max<std::int64_t>(kv_span(max_context), c.sliding_window))
@@ -148,11 +151,11 @@ std::size_t forward_bytes(const TextConfig& c, std::int32_t cols, std::int32_t l
                                                 : 0;
     const std::size_t moe      = routed + std::max(route, top_k * col + (saving ? col : 0) + std::max(experts, lora_route));
     // The output: its mix and norm, the head's BF16 input and the logits (the head is the widest weight a tensor-core
-    // call stages when every column's logits are kept; --dense-q8 re-encodes it, so nothing is staged then).
+    // call stages when every column's logits are kept; a Q8 head is staged in bounded row tiles).
     const std::size_t lc = static_cast<std::size_t>(logit_cols);
-    const bool head_tc   = tc.dense && logit_cols >= kTensorCoreMinColumns && dense == nullptr;
+    const bool head_tc   = tc.dense && logit_cols >= kTensorCoreMinColumns;
     const std::size_t output = col + mix + h * 2 * lc + std::size_t(c.vocab_size) * 4 * lc + ops::low_rank_update_fp32_batch_workspace_bytes(1, logit_cols) +
-                               (head_tc ? ops::projection_tc_workspace_bytes(i32(h), i32(c.vocab_size), logit_cols) : 0);
+                               (head_tc ? projection_workspace(dense != nullptr, i32(h), i32(c.vocab_size), logit_cols) : 0);
     // Each allocation pads to 256 bytes; a visit makes about 60. The stages are each an upper bound (the golden test's
     // layout harness prints the peak against it), so the margin is small.
     return persistent + std::max(crossing + std::max({inputs, attention, moe}), output) + (c.num_layer_visits * 2 + 64) * kAlign * 4 +
@@ -813,7 +816,7 @@ Tensor TextProgram::project(const Tensor& x, std::span<const WeightId> weights, 
     std::int32_t total = 0;
     for (const auto n : rows) { total += n; }
     Tensor out = workspace_.alloc(DType::FP32, {total, cols});
-    // The same quantized projection serves every width, including wide prefill.
+    // Both routes consume the same resident Q8 codes. Narrow decode and verification retain the scalar arithmetic.
     if (limits_.dense != nullptr && limits_.dense->find(weights.front()) != nullptr) {
         std::array<ops::Q8Weight, ops::kProjectionMaxWeights> q8;
         for (std::size_t i = 0; i < weights.size(); ++i) {
@@ -823,7 +826,12 @@ Tensor TextProgram::project(const Tensor& x, std::span<const WeightId> weights, 
             }
             q8[i] = *found;
         }
-        ops::projection_q8_fp32(x, std::span<const ops::Q8Weight>(q8.data(), weights.size()), out, stream_);
+        const std::span<const ops::Q8Weight> group(q8.data(), weights.size());
+        if (limits_.prefill_tc.dense && cols >= kTensorCoreMinColumns) {
+            ops::projection_tc_fp32(x, group, out, workspace_, stream_);
+        } else {
+            ops::projection_q8_fp32(x, group, out, stream_);
+        }
         return out;
     }
     std::array<Tensor, ops::kProjectionMaxWeights> views;
