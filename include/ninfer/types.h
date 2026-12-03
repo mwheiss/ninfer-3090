@@ -270,6 +270,9 @@ struct SpeculativeOptions {
     bool mtp_batch_drafts_off = false;
     // --mtp-batch-drafts was given, even as `auto`: refused where it cannot apply (see mtp_batch_drafts_requested).
     bool mtp_batch_drafts_given = false;
+    // Override the DFlash2 startup sizing estimate. The Program still prepares the complete
+    // graph set. Zero selects the topology-based estimate.
+    std::size_t dflash2_graph_allowance_bytes = 0;
     // DSpark (--draft-min-p P): a round's drafts stop before the first whose drafter probability is below P, in [0, 1)
     // (0: off). Only speed changes, never the output.
     float draft_min_p = 0.0F;

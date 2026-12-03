@@ -1332,7 +1332,9 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                         "Host context default overflow");
     }
     impl->workspace = build_workspace_plan(*impl);
-    if (impl->use_cuda_graph) {
+    if (inputs.dflash2_graph_allowance_bytes != 0) {
+        impl->graph_allowance_bytes = inputs.dflash2_graph_allowance_bytes;
+    } else if (impl->use_cuda_graph) {
         // Definitions remain per execution profile, but only one executable is instantiated for
         // each reachable node-topology class. These bounds cover the largest profile installed in
         // each class and the driver/module state materialized while qualifying all definitions.
@@ -1507,6 +1509,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .ngram_min_match      = options.speculative.ngram_min_match,
         .adaptive_draft_tokens = options.speculative.adaptive_draft_tokens,
         .mtp_batch_window     = resolved_mtp_batch_window(options, parameters, device),
+        .dflash2_graph_allowance_bytes = options.speculative.dflash2_graph_allowance_bytes,
         .speculative_backend  = options.speculative.backend,
         .relaxed_drafting     = options.relaxed_drafting.has_value(),
         .draft_context_rows   = options.draft_context_rows,

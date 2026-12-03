@@ -129,6 +129,7 @@ struct SequencePlanningInputs {
     // MTP: each batch width's drafts (entry B - 1 for B requests), resolved from
     // SpeculativeOptions::mtp_batch_drafts; every entry is draft_window when the option is off.
     std::array<std::uint32_t, kMaximumConcurrency> mtp_batch_window{};
+    std::size_t dflash2_graph_allowance_bytes = 0;
     SpeculativeBackend speculative_backend  = SpeculativeBackend::None;
     // EngineOptions::relaxed_drafting is set: verification runs the relaxed acceptance instances.
     bool relaxed_drafting                   = false;

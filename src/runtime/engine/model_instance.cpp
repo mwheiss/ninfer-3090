@@ -367,6 +367,11 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     // A mix keeps its base (the MTP layer's cache and the context-store binding) at INT8 G64, as
     // the CLI and serve parsers set it, whatever kv_cache a direct caller left in place.
     if (!options.kv_layers.empty()) { options.kv_cache = KvCacheStorage::Int8Group64; }
+    if (options.speculative.dflash2_graph_allowance_bytes != 0 &&
+        (options.purpose != EnginePurpose::Generation ||
+         options.speculative.backend != SpeculativeBackend::DFlash2 || !options.use_cuda_graph)) {
+        throw std::invalid_argument("dflash2_graph_allowance_bytes requires DFlash2 with CUDA graphs");
+    }
     switch (options.purpose) {
     case EnginePurpose::Generation:
         break;
