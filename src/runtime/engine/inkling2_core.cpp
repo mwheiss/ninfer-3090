@@ -884,7 +884,7 @@ Inkling2Core::Inkling2Core(const EngineOptions& options, DeviceContext& device) 
                 std::size_t free_bytes = 0, total_bytes = 0;
                 check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "memory info");
                 const std::size_t page_bytes = ink::GlobalKvPool::page_bytes(ink::global_kv_planes(model_->config(), limits));
-                const std::size_t keep       = kStartupSpare + options_.kv_capacity.automatic_headroom_bytes;
+                const std::size_t keep       = fit_context_headroom_bytes(options_) + options_.kv_capacity.automatic_headroom_bytes;
                 const std::uint32_t base     = limits.kv_pool_pages;
                 std::uint32_t extra = free_bytes > keep ? static_cast<std::uint32_t>(std::min<std::size_t>((free_bytes - keep) / page_bytes, static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max() / kPagedKVPageSize) - base)) : 0;
                 while (extra > 0) {
