@@ -541,6 +541,13 @@ models::qwen3_5::Frontend make_instance_frontend(const models::qwen3_5::Model& m
 // EngineOptions::kv_value_means for `model`: one cache storage per full-attention layer.
 models::qwen3_5::execution::ValueCentringRequest
 value_centring_request(const models::qwen3_5::Model& model, const EngineOptions& options) {
+    const auto layers = model.config().text.full_attention_layers;
+    if (!options.kv_layers.empty() && options.kv_layers.size() != layers) {
+        throw std::invalid_argument("a per-layer KV spec names " +
+                                    std::to_string(options.kv_layers.size()) +
+                                    " layers; this model has " + std::to_string(layers) +
+                                    " full-attention layers");
+    }
     models::qwen3_5::execution::ValueCentringRequest request{
         .means           = options.kv_value_means,
         .capture         = options.kv_value_means_capture,
@@ -548,7 +555,7 @@ value_centring_request(const models::qwen3_5::Model& model, const EngineOptions&
         .several_devices = options.devices.size() > 1,
     };
     if (request.layer_storage.empty()) {
-        request.layer_storage.assign(model.config().text.full_attention_layers, options.kv_cache);
+        request.layer_storage.assign(layers, options.kv_cache);
     }
     return request;
 }
