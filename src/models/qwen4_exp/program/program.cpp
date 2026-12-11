@@ -474,6 +474,8 @@ struct IoLayout {
     // LoRA: the call's adapter slot (one word) or each lane's (I32, -1 for none).
     std::size_t lora = 0;
     std::size_t ngram = 0, bytes = 0;
+    // Host-only staging beyond the prefix and n-gram rows uploaded from this block.
+    std::size_t mtp_commit_rope = 0, host_bytes = 0;
 
     static IoLayout plan(std::size_t columns, std::size_t row_bytes, std::size_t logits, std::size_t drafts,
                          bool vision, std::size_t lanes) {
@@ -515,6 +517,11 @@ struct IoLayout {
         }
         out.ngram = at;
         out.bytes = align(out.ngram + row_bytes * columns);
+        out.host_bytes = out.bytes;
+        if (drafts > 0) {
+            out.mtp_commit_rope = out.bytes;
+            out.host_bytes = align(out.bytes + 3 * sizeof(std::int32_t) * (drafts + 1));
+        }
         return out;
     }
 
@@ -1179,7 +1186,7 @@ public:
 
         io_device_ = DeviceBuffer(plan_.bytes.io);
         allocated += plan_.bytes.io;
-        io_host_ = PinnedHostBuffer(plan_.io.bytes);
+        io_host_ = PinnedHostBuffer(plan_.io.host_bytes);
         host_token_ = PinnedHostBuffer(64);
         // A grammar mask per lane, or with --mtp-constrained one per verified position when more.
         mask_host_  = PinnedHostBuffer(std::max<std::uint64_t>(4ULL * plan_.mask_words * plan_.lanes,
@@ -6246,11 +6253,12 @@ private:
             ops::ple_conv_commit(Tensor(spec_base() + sp.ple, DType::BF16, {dim(c_.residual_width()), W, 1}), commit,
                                  ple_state_, ple_slot_, s);
         }
-        // The catch-up's RoPE words: the committed cells' positions, [k, 3] axis-major over the
-        // round's (a k-column prefix of the round's [W, 3] words is not one); the next round stages
-        // its own.
+        // Repack the committed cells' RoPE words for the narrower [k, 3] axis-major view.
+        // Keep this upload's source separate from the next round's input staging: plain
+        // decode can write its positions before the GPU has read these words. The next
+        // verification waits for this stream before it can commit and reuse this region.
         auto* host = static_cast<std::byte*>(io_host_.data());
-        auto* rope = reinterpret_cast<std::int32_t*>(host + plan_.io.rope);
+        auto* rope = reinterpret_cast<std::int32_t*>(host + plan_.io.mtp_commit_rope);
         stage_rope(L().rope, static_cast<std::uint32_t>(S), k, std::span<std::int32_t>(rope, 3ULL * k), k, 0);
         upload_pinned(base + plan_.io.rope, rope, 12ULL * k, s);
         mtp_catch_up(S, k);
