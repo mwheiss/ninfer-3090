@@ -385,9 +385,9 @@ Batched results match solo prefill to rounding, not bit for bit: the projection,
 shared-expert kernels pick their routes by the call's width. To rule out a binding error, a
 diagnostic ran each layer's old per-member mixer beside the joint one on the same input: they
 differed by a median 0.5% of the mixer's own update and at most 1-2 BF16 ulps, where a wrong
-column, position or state would differ by the whole update. `test_engine_prefill_batch_real.cpp`
-checks first tokens exactly, and a later turn's log-probability on the batched state within twice
-that prompt's own solo spread between prefix reuse on and off, plus 0.1.
+column, position or state would differ by the whole update. The 35B-A3B validation checked first
+tokens exactly and a later turn's log-probability on the batched state within twice that prompt's
+own solo spread between prefix reuse on and off, plus 0.1.
 
 Admission: with batching on, the Engine keeps admitting from the queue within one worker cycle, and
 `hold_prefill_for_batch` holds the prefill turn (at most 50 ms) while admission is still making

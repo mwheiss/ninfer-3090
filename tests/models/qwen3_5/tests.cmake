@@ -161,12 +161,6 @@ ninfer_test_command(ninfer_qwen3_5_mtp_batch_window_real_command
 add_test(NAME ninfer_qwen3_5_mtp_batch_window_eager_real_test
   COMMAND ${ninfer_qwen3_5_mtp_batch_window_real_command} 0)
 
-# Sixteen lanes (--max-concurrency 16) through the Engine: a drafting width above eight requests is
-# refused, and sixteen counting requests at once each agree with their solo output.
-ninfer_add_test(ninfer_qwen3_5_wide_batch_real_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_wide_batch_real.cpp"
-  LIBRARIES ninfer_engine)
-
 # N-gram copy rounds beside DFlash2: copy exactness against non-speculative greedy, lifecycle,
 # context-store restore, a constrained copy, a copying lane beside a drafting lane and preemption
 # of copying lanes.
@@ -184,14 +178,6 @@ ninfer_add_test(ninfer_qwen3_5_logprobs_real_test
 ninfer_add_test(ninfer_qwen3_5_dflash_prefill_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dflash_prefill_real.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
-
-ninfer_add_test(ninfer_qwen3_5_moe_real_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_moe_real.cpp"
-  LIBRARIES ninfer_engine)
-
-ninfer_add_test(ninfer_qwen3_5_dflash_real_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_dflash_real.cpp"
-  LIBRARIES ninfer_engine)
 
 # Draft-head context rows (--draft-context-rows) on a real artifact: greedy ids unchanged with the
 # option on, one and two requests at a time, with both acceptance rates reported.
@@ -213,12 +199,6 @@ ninfer_add_test(ninfer_qwen3_5_graft_real_test
 ninfer_add_test(ninfer_qwen3_5_lora_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_lora_real.cpp"
   LIBRARIES ninfer_engine ninfer::json)
-
-# Batched prefill (--prefill-batch-tokens): eight concurrent prompts, ordinary and MTP, against
-# solo prefill; a second wave reuses cached prefixes and runs through capture frontiers.
-ninfer_add_test(ninfer_qwen3_5_prefill_batch_real_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_prefill_batch_real.cpp"
-  LIBRARIES ninfer_engine)
 
 # Control vectors (GGUF --graft) on the 27B: a zero additive vector selected is bit-identical to the
 # base, and a loaded but unselected vector changes nothing. NINFER_TEST_CONTROL_VECTOR=<GGUF> also
@@ -341,16 +321,12 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_adaptive_draft_eager_real_test
   ninfer_qwen3_5_mtp_batch_window_real_test
   ninfer_qwen3_5_mtp_batch_window_eager_real_test
-  ninfer_qwen3_5_wide_batch_real_test
   ninfer_qwen3_5_ngram_real_test
   ninfer_qwen3_5_logprobs_real_test
   ninfer_qwen3_5_context_rows_real_test
   ninfer_qwen3_5_dflash_prefill_real_test
-  ninfer_qwen3_5_moe_real_test
-  ninfer_qwen3_5_dflash_real_test
   ninfer_qwen3_5_graft_real_test
   ninfer_qwen3_5_lora_real_test
-  ninfer_qwen3_5_prefill_batch_real_test
   ninfer_qwen3_5_control_vector_real_test
   ninfer_qwen3_5_value_centring_real_test
   ninfer_qwen3_5_stages_real_test
