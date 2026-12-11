@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.artifact.formats import GGML_BLOCK_FORMATS, GGML_RECORD_FORMATS
 from tools.artifact.layouts import ggml_expert_record_geometry
 from tools.artifact.schema import TensorSpec
-from tools.artifact.writer import ArtifactWriter
+from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
 
 
 # The C++ side expects every GGML object's rows, and every expert record's parts in record
@@ -57,7 +57,7 @@ def main() -> int:
     matrix = _pattern(130 * 130 * 2)
     ggml_specs, ggml_data, ggml_bindings = _ggml_objects()
     with tempfile.TemporaryDirectory(prefix="ninfer-writer-interop-") as temporary:
-        for label, limit in (("single", 1_000_000), ("sharded", 65536)):
+        for label, limit in (("single", DEFAULT_MAX_FILE_BYTES), ("sharded", 65_536)):
             path = Path(temporary) / f"{label}.ninfer"
             with ArtifactWriter(
                 path,
@@ -75,6 +75,8 @@ def main() -> int:
                 },
                 max_file_bytes=limit,
             ) as writer:
+                file_count = len(writer.directory.files)
+                assert (file_count > 1) == (label == "sharded"), (label, file_count)
                 writer.write_object("matrix", matrix)
                 for name, payload in ggml_data.items():
                     writer.write_object(name, payload)
