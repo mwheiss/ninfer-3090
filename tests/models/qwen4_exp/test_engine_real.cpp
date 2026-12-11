@@ -1980,10 +1980,17 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Cache placement is the variable under test. Keep the mixer precision fixed when a
+        // small Qwen4 cache would otherwise switch automatic INT8 mixers back to BF16.
+        const auto placement_options = [&] {
+            auto options = base_options(artifact, max_context);
+            options.flash_next.no_hc_int8 = true;
+            return options;
+        };
         const double ram_before = available_ram_gib();
         std::vector<TokenId> cold;
         {
-            EngineOptions options                = base_options(artifact, max_context);
+            EngineOptions options                = placement_options();
             options.flash_next.expert_state_path = state_path;
             Engine engine(options);
             const Run first = generate(engine, prompt, generate_tokens);
@@ -2004,7 +2011,7 @@ int main(int argc, char** argv) {
             ok = false;
         }
         {
-            EngineOptions options                = base_options(artifact, max_context);
+            EngineOptions options                = placement_options();
             options.flash_next.expert_state_path = state_path;
             Engine engine(options);
             const Run run = generate(engine, prompt, generate_tokens);
@@ -2013,7 +2020,7 @@ int main(int argc, char** argv) {
         }
         wait_for_ram(ram_before);
         {
-            EngineOptions options                 = base_options(artifact, max_context);
+            EngineOptions options                 = placement_options();
             options.flash_next.save_expert_state  = false;
             options.flash_next.expert_cache_bytes = 1ULL << 30;
             options.flash_next.kv_base_tokens     = 64;
