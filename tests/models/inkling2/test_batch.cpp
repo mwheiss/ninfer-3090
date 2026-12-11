@@ -121,9 +121,26 @@ int main() {
         cudaStream_t stream = nullptr;
         if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) { throw std::runtime_error("cannot create a stream"); }
 
+        // Prompts across the split threshold (512 keys) and the sliding window (1024), finishing at different lengths.
+        const std::int32_t lengths[] = {37, 300, 470, 505, 700, 1030, 1500, 2100, 90, 260, 520, 610, 900, 1100, 1800, 2400};
+        std::vector<Prompt> prompts;
+        std::uint32_t seed = 12345;
+        std::int32_t max_context = 0;
+        for (std::size_t i = 0; i < std::size(lengths); ++i) {
+            Prompt p;
+            for (std::int32_t j = 0; j < lengths[i]; ++j) {
+                seed = seed * 1664525U + 1013904223U;
+                p.tokens.push_back(static_cast<std::int32_t>(1000 + (seed >> 8) % 120000));
+            }
+            p.decode = std::max(4, n_tokens - static_cast<std::int32_t>(i) * 3);
+            max_context = std::max(max_context, lengths[i] + p.decode);
+            prompts.push_back(std::move(p));
+        }
+
         // The Engine's limits (FP16 rings, tensor-core prefill, split attention, last-column prefill logits).
         constexpr std::int32_t kChunk = 256;
-        ink::ProgramLimits limits{4096, kChunk};
+        // Allocate the history the fixture can use in every slot.
+        ink::ProgramLimits limits{max_context, kChunk};
         limits.kv_fp16     = !fp32;
         limits.last_logits = true;
         limits.prefill_tc  = ink::ProgramLimits::TensorCoreParts::all();
@@ -134,21 +151,8 @@ int main() {
                 if (!c.local[c.physical(v)]) { limits.kv_lowbit_k[v] = static_cast<std::uint8_t>(kbits), limits.kv_lowbit_v[v] = static_cast<std::uint8_t>(vbits); }
             }
         }
-        std::printf("KV %s; %d tokens a request\n", kv.empty() ? "FP16" : kv.c_str(), n_tokens);
-
-        // Prompts across the split threshold (512 keys) and the sliding window (1024), finishing at different lengths.
-        const std::int32_t lengths[] = {37, 300, 470, 505, 700, 1030, 1500, 2100, 90, 260, 520, 610, 900, 1100, 1800, 2400};
-        std::vector<Prompt> prompts;
-        std::uint32_t seed = 12345;
-        for (std::size_t i = 0; i < std::size(lengths); ++i) {
-            Prompt p;
-            for (std::int32_t j = 0; j < lengths[i]; ++j) {
-                seed = seed * 1664525U + 1013904223U;
-                p.tokens.push_back(static_cast<std::int32_t>(1000 + (seed >> 8) % 120000));
-            }
-            p.decode = std::max(4, n_tokens - static_cast<std::int32_t>(i) * 3);
-            prompts.push_back(std::move(p));
-        }
+        std::printf("KV %s; %d tokens a request, max context %d\n",
+                    kv.empty() ? "FP16" : kv.c_str(), n_tokens, max_context);
 
         // Each request alone, through the single-sequence path.
         std::vector<Run> solo(prompts.size());
@@ -171,7 +175,6 @@ int main() {
 
         ink::ProgramLimits batch_limits = limits;
         batch_limits.slots = ink::kMaxBatchColumns;
-        ink::TextProgram program(*model, batch_limits, stream);
         const auto staggered = [&](ink::TextProgram& program, const std::string& label, const std::int32_t in_flight) {
             struct Active {
                 std::size_t request;
@@ -243,6 +246,7 @@ int main() {
                         mismatched == 0 ? "every logit byte-equal to the solo runs" : (std::to_string(mismatched) + " columns differ").c_str());
         };
         if (only == 0) {
+            ink::TextProgram program(*model, batch_limits, stream);
             for (const std::int32_t in_flight : {2, 4, 8, 16}) { staggered(program, "", in_flight); }
         }
         if (only == 0 && !fp32) {
@@ -295,29 +299,32 @@ int main() {
             // (one shared token would route every column to the same experts, which flatters the wider batches).
             Prompt p = prompts[5];
             std::vector<float> last;
-            for (std::int32_t s = 0; s < ink::kMaxBatchColumns; ++s) {
-                program.select(s);
-                program.reset();
-                prefill(program, p, kChunk, last, vocab, stream);
-            }
-            for (const std::int32_t b : {1, 2, 4, 8, 12, 16}) {
-                if (only > 0 && b != only) { continue; }
-                std::vector<std::int32_t> slots(static_cast<std::size_t>(b)), tokens(static_cast<std::size_t>(b), argmax(last));
-                for (std::int32_t i = 0; i < b; ++i) {
-                    slots[static_cast<std::size_t>(i)] = i;
-                    if (i > 0) { tokens[static_cast<std::size_t>(i)] = p.tokens[(static_cast<std::size_t>(i) * 97) % p.tokens.size()]; }
+            {
+                ink::TextProgram program(*model, batch_limits, stream);
+                for (std::int32_t s = 0; s < ink::kMaxBatchColumns; ++s) {
+                    program.select(s);
+                    program.reset();
+                    prefill(program, p, kChunk, last, vocab, stream);
                 }
-                (void)program.forward_batch(slots, tokens);
-                cudaStreamSynchronize(stream);
-                const auto t0 = Clock::now();
-                constexpr int kSteps = 64;
-                cudaProfilerStart();
-                for (int k = 0; k < kSteps; ++k) { (void)program.forward_batch(slots, tokens); }
-                cudaStreamSynchronize(stream);
-                cudaProfilerStop();
-                const double s = std::chrono::duration<double>(Clock::now() - t0).count();
-                std::printf("bench B %d: %.2f ms a step, %.1f tok/s aggregate, %.1f a request\n", b, 1e3 * s / kSteps, b * kSteps / s,
-                            kSteps / s);
+                for (const std::int32_t b : {1, 2, 4, 8, 12, 16}) {
+                    if (only > 0 && b != only) { continue; }
+                    std::vector<std::int32_t> slots(static_cast<std::size_t>(b)), tokens(static_cast<std::size_t>(b), argmax(last));
+                    for (std::int32_t i = 0; i < b; ++i) {
+                        slots[static_cast<std::size_t>(i)] = i;
+                        if (i > 0) { tokens[static_cast<std::size_t>(i)] = p.tokens[(static_cast<std::size_t>(i) * 97) % p.tokens.size()]; }
+                    }
+                    (void)program.forward_batch(slots, tokens);
+                    cudaStreamSynchronize(stream);
+                    const auto t0 = Clock::now();
+                    constexpr int kSteps = 64;
+                    cudaProfilerStart();
+                    for (int k = 0; k < kSteps; ++k) { (void)program.forward_batch(slots, tokens); }
+                    cudaStreamSynchronize(stream);
+                    cudaProfilerStop();
+                    const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+                    std::printf("bench B %d: %.2f ms a step, %.1f tok/s aggregate, %.1f a request\n", b, 1e3 * s / kSteps, b * kSteps / s,
+                                kSteps / s);
+                }
             }
             // The single-sequence graph at the same context, for reference.
             if (only > 0) {
