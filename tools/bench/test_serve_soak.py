@@ -107,9 +107,10 @@ class Handler(BaseHTTPRequestHandler):
             with self.state.lock:
                 self.state.posts["image"] += 1
             if not self.state.vision:
-                err = {"error": {"code": "vision_disabled", "message": "Vision is disabled"}}
+                message = "Vision is disabled for this server"
+                err = {"error": {"code": "vision_disabled", "message": message}}
                 return self._json(400, err if not anthropic else {"type": "error", "error": {
-                    "type": "invalid_request_error", "message": "Vision is disabled"}})
+                    "type": "invalid_request_error", "message": f"messages: {message}"}})
         if len(text) // 4 > CONTEXT and self.state.mode != "accept_over":
             with self.state.lock:
                 self.state.posts["over"] += 1
@@ -238,18 +239,28 @@ def test_a_clean_server_passes_and_every_kind_runs():
 
 
 def test_images_are_skipped_when_the_server_has_no_vision():
-    server, state = fake_server("clean", vision=False)
-    try:
-        with tempfile.TemporaryDirectory() as images:
-            with open(os.path.join(images, "a.png"), "wb") as handle:
-                handle.write(png())
-            code, report, output = run_soak(server, ["--images", images, "--kinds", "chat,image", "--max-requests", "2"])
-    finally:
-        server.shutdown()
-    check(code == 0, f"vision_disabled must not fail the run: {report['failures']}\n{output}")
-    check(report["requests"]["by_kind"]["image"].get("skipped_no_vision") == 1,
-          f"image outcome {report['requests']['by_kind']['image']}")
-    check(state.posts["image"] == 1, "images were retried after vision_disabled")
+    for seed, expected_path in ((0, "/v1/chat/completions"), (5, "/v1/messages")):
+        server, state = fake_server("clean", vision=False)
+        try:
+            with tempfile.TemporaryDirectory() as images:
+                with open(os.path.join(images, "a.png"), "wb") as handle:
+                    handle.write(png())
+                code, report, output = run_soak(
+                    server,
+                    ["--images", images, "--kinds", "chat,image",
+                     "--max-requests", "3", "--seed", str(seed)],
+                    minutes="1",
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+        first_generation = next(path for method, path, _ in state.seen
+                                if method == "POST" and path in ("/v1/chat/completions", "/v1/messages"))
+        check(first_generation == expected_path, f"seed {seed} used {first_generation} for its image")
+        check(code == 0, f"vision_disabled must not fail the run: {report['failures']}\n{output}")
+        check(report["requests"]["by_kind"]["image"].get("skipped_no_vision") == 1,
+              f"image outcome {report['requests']['by_kind']['image']}")
+        check(state.posts["image"] == 1, "images were retried after vision_disabled")
 
 
 def test_a_stalled_stream_is_flagged():

@@ -491,7 +491,11 @@ class Soak:
             else:
                 outcome, failure = "failed", (f"expected HTTP 400 context_length_exceeded, got {req.status} "
                                               f"{code or error_type or ''} {message}").strip()
-        elif req.kind == "image" and req.status == 400 and code == "vision_disabled":
+        elif req.kind == "image" and req.status == 400 and (
+            code == "vision_disabled"
+            or (req.protocol == "anthropic" and error_type == "invalid_request_error"
+                and message.removeprefix("messages: ") == "Vision is disabled for this server")
+        ):
             outcome = "skipped_no_vision"
             self.vision_enabled = False
         else:
