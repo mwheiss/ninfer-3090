@@ -419,15 +419,23 @@ int exercise_hydration(const char* artifact, const fs::path& root, const Control
 // An image does not depend on how the model is split into pipeline stages: a session written by a
 // two-stage Engine (both stages on device 0) is restored by a single-device one, and the reverse,
 // and each continues exactly as the single-device control.
-int exercise_stages(const char* artifact, const fs::path& root, const Control& control) {
+int exercise_stages(const char* artifact, const fs::path& root) {
     if (kSpec == Spec::DFlash2Ngram) {
         // Copy rounds widen a round past the drafter's width, which pipeline stages do not run.
         std::cout << "stages: skipped (n-gram copy drafting does not run in pipeline stages)\n";
         return 0;
     }
-    auto split    = store_engine_options(artifact);
-    split.devices = {0, 0};
-    const auto single = store_engine_options(artifact);
+    auto single = store_engine_options(artifact);
+    // Multi-stage engines keep KV values uncentred. Use the same encoded KV representation
+    // for both directions and for the greedy continuation reference.
+    single.kv_value_means = "off";
+    auto split           = single;
+    split.devices        = {0, 0};
+    Control control;
+    {
+        ninfer::Engine engine(single);
+        control = control_turns(engine, kShortFirst, kShortQuestion);
+    }
     const struct {
         const char* label;
         const ninfer::EngineOptions* writer;
@@ -450,7 +458,8 @@ int exercise_stages(const char* artifact, const fs::path& root, const Control& c
         const auto stats = engine.runtime_stats();
         if (stats.context_store_restored != 1) {
             std::cerr << leg.label << ": the session was not restored: restored="
-                      << stats.context_store_restored << '\n';
+                      << stats.context_store_restored << " foreign=" << stats.context_store_foreign
+                      << " images=" << stats.context_store_images << '\n';
             return 1;
         }
         const auto next = engine.generate(
@@ -847,6 +856,11 @@ int main(int argc, char** argv) {
             }
         } const cleanup{root};
 
+        // Run the cross-stage fixture directly when it is the only requested scenario.
+        const char* selected       = std::getenv("NINFER_STORE_REAL_SCENARIO");
+        const std::string scenario = selected ? selected : "all";
+        if (scenario == "stages") { return exercise_stages(artifact, root); }
+
         const std::vector<std::string> deep_first{pump_log(300, 0)};
         Control short_control, deep_control;
         {
@@ -870,9 +884,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        // NINFER_STORE_REAL_SCENARIO=hydration runs only that scenario (after the controls).
-        const char* selected       = std::getenv("NINFER_STORE_REAL_SCENARIO");
-        const std::string scenario = selected ? selected : "all";
         if (scenario == "all") {
             if (exercise_restart(artifact, root, short_control) != 0) { return 1; }
             if (exercise_crash(artifact, argv[0], root, short_control) != 0) { return 1; }
@@ -883,9 +894,7 @@ int main(int argc, char** argv) {
         if (scenario == "all" || scenario == "hydration") {
             if (exercise_hydration(artifact, root, deep_control, deep_first) != 0) { return 1; }
         }
-        if (scenario == "all" || scenario == "stages") {
-            if (exercise_stages(artifact, root, short_control) != 0) { return 1; }
-        }
+        if (scenario == "all" && exercise_stages(artifact, root) != 0) { return 1; }
         if (scenario == "all" || scenario == "recovery") {
             if (exercise_recovery(artifact, root, deep_control, deep_first) != 0) { return 1; }
         }
